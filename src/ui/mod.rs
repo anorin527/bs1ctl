@@ -438,9 +438,10 @@ impl App {
 
     pub(crate) fn load_curve_points(&self) -> Vec<(f32, u16)> {
         let cfg = self.cfg.lock().unwrap();
+        let power_max = self.shared.lock().power_max_rpm();
         cfg.smart_curve
             .clone()
-            .unwrap_or_else(|| crate::smart::DEFAULT_CURVE.to_vec())
+            .unwrap_or_else(|| crate::smart::default_curve(power_max))
     }
 
     pub(crate) fn apply_curve(&mut self, points: &[(f32, u16)]) {

@@ -37,6 +37,21 @@ pub const OFFICIAL_FALLBACK_CURVE: &[(f32, u16)] = &[
 /// 出厂默认曲线：采用官方兜底（温和）曲线。
 pub const DEFAULT_CURVE: &[(f32, u16)] = OFFICIAL_CONFIG_CURVE;
 
+/// 按供电档位生成出厂默认曲线：
+/// - 5V（上限 2700）：官方配置曲线原样；
+/// - 9V/20V 快充（上限 3000）：80°C 及以上的节点抬到供电上限 3000。
+pub fn default_curve(power_max: u16) -> Vec<(f32, u16)> {
+    let mut curve = OFFICIAL_CONFIG_CURVE.to_vec();
+    if power_max > DEFAULT_MAX_RPM {
+        for (temp, rpm) in curve.iter_mut() {
+            if *temp >= 80.0 {
+                *rpm = power_max;
+            }
+        }
+    }
+    curve
+}
+
 /// BS1 曲线下限（官方 JSON minRPM=1000；曲线节点最低 1300）。
 pub const DEFAULT_MIN_RPM: u16 = 1000;
 /// BS1 曲线上限（官方 JSON maxRPM=2700；9v/20v 为 3000）。
@@ -271,6 +286,17 @@ mod tests {
 
     fn curve() -> Vec<(f32, u16)> {
         vec![(30.0, 1200), (60.0, 2000), (90.0, 3300)]
+    }
+
+    #[test]
+    fn default_curve_follows_power_mode() {
+        let slow = default_curve(2700);
+        assert_eq!(slow, OFFICIAL_CONFIG_CURVE.to_vec());
+        let fast = default_curve(3000);
+        assert_eq!(fast[0], (30.0, 1300));
+        assert_eq!(fast[5], (80.0, 3000));
+        assert_eq!(fast[6], (90.0, 3000));
+        assert_eq!(fast[7], (100.0, 3000));
     }
 
     #[test]

@@ -740,7 +740,8 @@ pub(super) unsafe extern "system" fn wndproc(
                                 close(app);
                             }
                             CurveButton::Reset => {
-                                app.curve.points = crate::smart::DEFAULT_CURVE.to_vec();
+                                let power_max = app.shared.lock().power_max_rpm();
+        app.curve.points = crate::smart::default_curve(power_max);
                                 app.curve.status = curve_status(&app.curve.points, None);
                                 invalidate_curve(hwnd);
                             }
