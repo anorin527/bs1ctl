@@ -112,7 +112,7 @@ pub const PALETTE: [Rgb; 18] = [
     Rgb::new(255, 204, 0),
     Rgb::new(52, 199, 89),
     Rgb::new(50, 215, 200),
-    Rgb::new(0, 122, 255),
+    Rgb::new(0, 0, 255),
     Rgb::new(175, 82, 222),
     Rgb::new(255, 105, 180),
     Rgb::new(255, 45, 85),
@@ -137,7 +137,7 @@ impl Default for LightSettings {
     fn default() -> Self {
         LightSettings {
             mode: RgbMode::Pure,
-            color: Rgb::new(76, 194, 255),
+            color: Rgb::new(0, 0, 255),
             brightness: 100,
         }
     }
