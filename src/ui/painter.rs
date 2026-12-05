@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::GdiPlus::{
     GdipAddPathArc, GdipAddPathLine, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
     GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
-    GdipDeletePen, GdipDrawLineI, GdipDrawPath, GdipFillEllipseI, GdipFillPath, GdipFlush,
+    GdipDeletePen, GdipDrawLineI, GdipDrawLinesI, GdipDrawPath, GdipFillEllipseI, GdipFillPath, GdipFlush,
+    GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap, LineCapRound, LineJoinRound, Point,
     GdipSetSmoothingMode, GpBrush, GpGraphics, GpPath, GpPen, GpSolidFill, FillModeAlternate,
     FlushIntentionSync, SmoothingModeAntiAlias, UnitPixel,
 };
@@ -313,9 +314,15 @@ impl Painter {
             if GdipCreatePen1(argb, width, UnitPixel, &mut pen).0 != 0 {
                 return;
             }
-            for pair in pts.windows(2) {
-                let _ = GdipDrawLineI(self.g, pen, pair[0].0, pair[0].1, pair[1].0, pair[1].1);
-            }
+            // 圆角连接 + 圆头端点：避免弧线由多段直线拼成时出现锯齿/尖刺。
+            let _ = GdipSetPenLineJoin(pen, LineJoinRound);
+            let _ = GdipSetPenStartCap(pen, LineCapRound);
+            let _ = GdipSetPenEndCap(pen, LineCapRound);
+            let points: Vec<Point> = pts
+                .iter()
+                .map(|&(x, y)| Point { X: x, Y: y })
+                .collect();
+            let _ = GdipDrawLinesI(self.g, pen, points.as_ptr(), points.len() as i32);
             let _ = GdipDeletePen(pen);
         }
     }
