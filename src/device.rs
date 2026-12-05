@@ -449,10 +449,12 @@ fn apply_smart_tick(
         }
         return;
     };
-    let mut smart_cfg = build_smart_config(cfg, shared.lock().power_mode.max_rpm());
-    // 官方：5V 供电上限 2700，9V/20V 上限 3000；曲线/目标都按当前供电截断。
-    // 智能上限跟随供电档位（官方：5V=2700，9V/20V 快充=3000）。
-    let power_max = shared.lock().power_mode.max_rpm();
+    // 先取供电（shared），再取配置（cfg）：与 UI 线程保持相同锁顺序，避免死锁。
+    let power_max = match shared.try_lock() {
+        Some(st) => st.power_mode.max_rpm(),
+        None => return,
+    };
+    let mut smart_cfg = build_smart_config(cfg, power_max);
     smart_cfg.max_rpm = power_max.max(smart_cfg.min_rpm);
 
     // 1) 实时模式以设备 0xEF 上报为准（官方 FanSpeedPrepareService.CheckAndStart）。

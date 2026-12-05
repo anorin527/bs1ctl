@@ -59,6 +59,7 @@ pub enum HitTarget {
     Mode(usize),
     Swatch(usize),
     Slider,
+    ResetColor,
     Cancel,
     Apply,
 }
@@ -109,6 +110,7 @@ struct LightLayout {
     slider: RECT,
     hint: RECT,
     status: RECT,
+    reset_color: RECT,
     cancel: RECT,
     apply: RECT,
 }
@@ -143,6 +145,7 @@ impl LightLayout {
             brightness_value: srect(456.0, 282.0, 80.0, 20.0, scale),
             slider: srect(24.0, 310.0, 432.0, 12.0, scale),
             hint: srect(24.0, 336.0, 512.0, 40.0, scale),
+            reset_color: srect(392.0, 166.0, 144.0, 24.0, scale),
             status: srect(24.0, 386.0, 300.0, 22.0, scale),
             cancel: srect(340.0, 382.0, 96.0, 34.0, scale),
             apply: srect(448.0, 382.0, 88.0, 34.0, scale),
@@ -328,6 +331,9 @@ fn hit_test(app: &App, layout: &LightLayout, x: i32, y: i32) -> Option<HitTarget
     if contains(&slider, x, y) {
         return Some(HitTarget::Slider);
     }
+    if contains(&layout.reset_color, x, y) {
+        return Some(HitTarget::ResetColor);
+    }
     if contains(&layout.cancel, x, y) {
         return Some(HitTarget::Cancel);
     }
@@ -471,6 +477,13 @@ pub(super) unsafe extern "system" fn wndproc(
                             app.light.brightness = slider_value(&layout, x);
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
+                    }
+                    Some(HitTarget::ResetColor) => {
+                        app.light.mode = RgbMode::Pure;
+                        app.light.color = LightSettings::default().color;
+                        app.light.brightness = 100;
+                        app.light.status = "已恢复默认灯效（恒亮 · 默认颜色 · 100%），点「应用」生效".to_string();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     Some(HitTarget::Cancel) => close(app),
                     Some(HitTarget::Apply) => {
@@ -712,6 +725,7 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
     // 底部按钮
     let pressed = app.light.pressed;
     for (r, label, hovered, primary) in [
+        (&layout.reset_color, "恢复默认颜色", matches!(hover, Some(HitTarget::ResetColor)), false),
         (&layout.cancel, "取消", matches!(hover, Some(HitTarget::Cancel)), false),
         (&layout.apply, "应用", matches!(hover, Some(HitTarget::Apply)), true),
     ] {
@@ -721,7 +735,7 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
             } else {
                 C_ACCENT
             }
-        } else if pressed == Some(HitTarget::Cancel) || hovered {
+        } else if pressed == Some(HitTarget::ResetColor) || pressed == Some(HitTarget::Cancel) || hovered {
             C_BTN_HOVER
         } else {
             C_BTN
