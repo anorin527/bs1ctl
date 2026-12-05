@@ -131,6 +131,11 @@ impl Shared {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// 非阻塞加锁：UI 线程用它避免被工作线程的短持有阻塞。
+    pub fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, UiState>> {
+        self.state.try_lock().ok()
+    }
+
     pub fn set_conn(&self, kind: ConnKind) {
         self.lock().conn = kind;
     }

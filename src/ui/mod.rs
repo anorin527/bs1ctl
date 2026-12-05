@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, MSG, MF_STRING, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, IDC_ARROW,
-    IDC_HAND, IDI_APPLICATION, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
+    IDC_HAND, IDI_APPLICATION, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE,
     SW_SHOW, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION,
@@ -86,9 +86,31 @@ thread_local! {
 }
 
 /// 调试日志：设置环境变量 BS1CTL_DEBUG 后写入 %TEMP%\bs1ctl-ui.log。
+/// 托盘问题日志：写到 %LOCALAPPDATA%\Bs1Ctl\tray.log（便于真机排查）。
+fn write_tray_log(line: &str) {
+    use std::io::Write;
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("Bs1Ctl"));
+    if let Some(dir) = dir {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("tray.log"))
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
 fn debug_log(msg: &str) {
-    if std::env::var_os("BS1CTL_DEBUG").is_none() {
-        return;
+    let force = std::env::var_os("BS1CTL_DEBUG").is_some();
+    if !force {
+        // 兼容：无环境变量时也写临时日志，便于真机排查（失败静默）。
+        if std::env::var_os("BS1CTL_QUIET").is_some() {
+            return;
+        }
     }
     use std::io::Write;
     let path = std::env::temp_dir().join("bs1ctl-ui.log");
@@ -402,6 +424,8 @@ impl Layout {
 
 pub(crate) struct App {
     shared: Arc<Shared>,
+    /// 最近一次成功读到的状态快照（锁忙时兜底，避免界面卡住）。
+    state_cache: Option<UiState>,
     cfg: Arc<Mutex<AppConfig>>,
     worker: Option<WorkerHandle>,
     pub(crate) hwnd: HWND,
@@ -437,8 +461,13 @@ impl App {
     }
 
     pub(crate) fn load_curve_points(&self) -> Vec<(f32, u16)> {
+        // 锁顺序：shared → cfg（工作线程同样先 shared 后 cfg，避免死锁）。
+        let power_max = self
+            .shared
+            .try_lock()
+            .map(|s| s.power_max_rpm())
+            .unwrap_or(2700);
         let cfg = self.cfg.lock().unwrap();
-        let power_max = self.shared.lock().power_max_rpm();
         cfg.smart_curve
             .clone()
             .unwrap_or_else(|| crate::smart::default_curve(power_max))
@@ -480,6 +509,7 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
 
         let mut app = Box::new(App {
             shared: shared.clone(),
+            state_cache: None,
             cfg: cfg.clone(),
             worker: Some(worker),
             hwnd: HWND::default(),
@@ -602,7 +632,6 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
         );
 
         app.tray_retries = 40;
-        app.add_tray();
         let _ = SetTimer(Some(hwnd), TIMER_ID, 300, None);
 
         if !start_hidden {
@@ -694,6 +723,14 @@ impl App {
             version.uFlags = NOTIFY_ICON_DATA_FLAGS(0);
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &version);
             debug_log("tray: NIM_ADD 成功");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::env::temp_dir().join("bs1ctl-tray.log"))
+            {
+                use std::io::Write;
+                let _ = writeln!(file, "tray: NIM_ADD ok hwnd={:?} icon={:?}", self.hwnd.0, self.hicon.0);
+            }
         } else {
             self.tray_retries = self.tray_retries.saturating_sub(1);
             let err = windows::Win32::Foundation::GetLastError();
@@ -706,15 +743,7 @@ impl App {
                 self.hicon.0
             );
             debug_log(&line);
-            // 无条件落盘，便于用户在真机反馈托盘问题时提供日志。
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(std::env::temp_dir().join("bs1ctl-tray.log"))
-            {
-                use std::io::Write;
-                let _ = writeln!(file, "{line}");
-            }
+            write_tray_log(&line);
         }
     }
 
@@ -828,7 +857,14 @@ impl App {
     unsafe fn draw(&mut self, hdc: HDC) {
         let scale = self.scale;
         let lay = &self.lay;
-        let state = self.shared.lock().clone();
+        let state = match self.shared.try_lock() {
+            Some(guard) => {
+                let snapshot = guard.clone();
+                self.state_cache = Some(snapshot.clone());
+                snapshot
+            }
+            None => self.state_cache.clone().unwrap_or_default(),
+        };
 
         // 背景
         let full = rect(0, 0, lay.client_w, lay.client_h);
@@ -1026,14 +1062,23 @@ impl App {
                 p.fill_round(*r, 6.0 * scale, color);
             }
 
-            // 编辑曲线按钮
+            // 编辑曲线按钮（仅智能开启时可点）
             {
-                let hovered = self.hover == ID_EDIT_CURVE;
+                let enabled = smart_on;
+                let hovered = self.hover == ID_EDIT_CURVE && enabled;
                 p.fill_round(
                     lay.edit_btn,
                     6.0 * scale,
                     if hovered { C_BTN_HOVER } else { C_BTN },
                 );
+            }
+            // 灯光设置按钮（智能开启/超频挡不可点，绘制保持普通底色）
+            {
+                let enabled = !smart_on && !turbo_gear;
+                let hovered = self.hover == ID_LIGHT && enabled;
+                if hovered {
+                    p.fill_round(lay.light_btn, 6.0 * scale, C_BTN_HOVER);
+                }
             }
 
         }
@@ -1199,7 +1244,7 @@ impl App {
 
         text_out(hdc, "智能转速", lay.smart_label, f.small, C_TEXT, DT_LEFT);
 
-        let turbo_gear = matches!(self.shared.lock().gear, Some(Gear::Extreme));
+        let turbo_gear = matches!(state.gear, Some(Gear::Extreme));
         let sw_labels = ["灯光", "通电自启", "开机自启"];
         for (i, label) in sw_labels.iter().enumerate() {
             let disabled = i == 0 && (smart_on || turbo_gear);
@@ -1213,10 +1258,24 @@ impl App {
             );
         }
 
-        text_out(hdc, "编辑转速曲线", lay.edit_btn, f.small, C_TEXT, DT_CENTER);
+        text_out(
+            hdc,
+            "编辑转速曲线",
+            lay.edit_btn,
+            f.small,
+            if smart_on { C_TEXT } else { C_TEXT3 },
+            DT_CENTER,
+        );
 
         text_out(hdc, "重新连接", lay.reconnect, f.small, C_TEXT, DT_CENTER);
-        text_out(hdc, "灯光设置", lay.light_btn, f.small, C_TEXT, DT_CENTER);
+        text_out(
+            hdc,
+            "灯光设置",
+            lay.light_btn,
+            f.small,
+            if smart_on || turbo_gear { C_TEXT3 } else { C_TEXT },
+            DT_CENTER,
+        );
         text_out(hdc, "退出", lay.exit, f.small, C_ACCENT_DARK, DT_CENTER);
     }
 }
@@ -1349,10 +1408,24 @@ impl App {
                 }
             }
             Hit::EditCurve => {
-                curve::open(self);
+                if self.shared.try_lock().map(|s| s.smart_enabled).unwrap_or(false) {
+                    curve::open(self);
+                } else {
+                    self.set_error("请先开启智能转速，再编辑曲线");
+                }
             }
             Hit::LightSettings => {
-                light::open(self);
+                let (smart, turbo) = match self.shared.try_lock() {
+                    Some(s) => (s.smart_enabled, matches!(s.gear, Some(Gear::Extreme))),
+                    None => (false, false),
+                };
+                if smart {
+                    self.set_error("智能转速开启时，灯光由固件的温控灯效接管；关闭智能后可调");
+                } else if turbo {
+                    self.set_error("超频挡使用超频专用灯效，切换到其他挡位后可调灯光");
+                } else {
+                    light::open(self);
+                }
             }
             Hit::Reconnect => {
                 self.send(Request::Reconnect);
@@ -1392,9 +1465,9 @@ unsafe extern "system" fn wndproc(
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
             if wparam.0 == TIMER_ID {
-                let view = {
-                    let state = app.shared.lock();
-                    View::capture(&state)
+                let view = match app.shared.try_lock() {
+                    Some(state) => View::capture(&state),
+                    None => app.view.clone(),
                 };
                 if view != app.view {
                     app.view = view;
@@ -1453,10 +1526,17 @@ unsafe extern "system" fn wndproc(
                 if !app.tray_added {
                     app.add_tray();
                 }
-                app.show_main(false);
-                if app.tray_added && !app.balloon_shown {
-                    app.balloon_shown = true;
-                    app.show_balloon("BS1 散热器", "已最小化到托盘，右键托盘图标可打开界面或退出");
+                if app.tray_added {
+                    app.show_main(false);
+                    if !app.balloon_shown {
+                        app.balloon_shown = true;
+                        app.show_balloon("BS1 散热器", "已最小化到托盘，右键托盘图标可打开界面或退出");
+                    }
+                } else {
+                    // 托盘注册失败时，至少最小化到任务栏，避免用户找不到窗口。
+                    write_tray_log("close: tray 不可用，已退化为最小化到任务栏");
+                    app.set_error("托盘图标不可用，已最小化到任务栏；日志：%LOCALAPPDATA%\\Bs1Ctl\\tray.log");
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 }
             }
             LRESULT(0)
