@@ -1,6 +1,6 @@
 ﻿# bs1ctl — Flydigi BS1 散热器的极简控制器
 
-用 Rust 重写的 [Flydigi BS1](https://www.flydigi.com/) 笔记本压风式散热底座控制器：单文件 **496 KB**、单进程、无第三方运行库、无广告无遥测，只保留「让风扇和灯光正常工作」所需的功能。逐字节复刻官方的智能转速算法与智能灯效。
+用 Rust 重写的 [Flydigi BS1](https://www.flydigi.com/) 笔记本压风式散热底座控制器：单文件 **553 KB**、单进程、无第三方运行库、无广告无遥测，只保留「让风扇和灯光正常工作」所需的功能。逐字节复刻官方的智能转速算法与智能灯效。
 
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?logo=windows)](https://www.microsoft.com/windows)
@@ -13,13 +13,14 @@
 
 而散热器本身只说一种 7 字节帧格式的串口协议。本项目用 Rust 重写了其中最小可用子集：
 
-- **单文件 496 KB**，静态链接 CRT，无需安装 .NET / VC++ 运行库；
+- **单文件 555 KB**，静态链接 CRT，无需安装 .NET / VC++ 运行库；
 - **单进程**，启动即用，空闲时约 3 秒一次保活；
-- 深色自绘界面，接近 WinUI 3 的观感，但不引入任何 UI 框架。
+- 深色自绘界面，接近 WinUI 3 的观感，但不引入任何 UI 框架；
+- 自绘矢量图标（风扇几何图形），窗口 / 任务栏 / 托盘都有，不依赖任何图片资源。
 
 ## 截图
 
-| 主界面（固定挡位 / 实时状态） | 智能转速 | 曲线编辑窗口 |
+| 主界面（信息区 + 控制区 + 曲线） | 智能转速（固件灯效） | 曲线编辑窗口 |
 | --- | --- | --- |
 | ![主界面](assets/gui-main.png) | ![智能转速](assets/gui-smart.png) | ![曲线编辑](assets/gui-curve.png) |
 
@@ -30,32 +31,34 @@
 - 固定挡位：静音 / 标准 / 强劲 / 超频（对应固件 1–4 挡，`0x08`）；
 - 手动实时转速：500–4000 RPM 滑杆（`0x23` 进入实时模式 + `0x21` 设置转速）；
 - 智能转速（与官方同算法）：读取 CPU（ACPI 热区）/ GPU（NVML）温度，取更热者查曲线得到目标转速，0.5 秒周期校准；
-  - 曲线为官方 BS1 默认曲线（30→1300 … 80→2700 RPM，上限 2700），可在图表编辑窗口中拖动调整，支持加点/删点/重置；
+  - 曲线为官方 BS1 默认曲线（30→1300 … 80→2700 RPM，上限 2700），在图表编辑窗口中可拖动圆点、双击加点、右键删点、一键重置；
   - 目标转速会与设备 `0xEF` 上报的目标去重；进入实时模式、退出时恢复灯效与上次手动挡位。
 
 **灯光与开关**
 
-- 灯光开 / 关（`0x46`）；\n- **智能灯效**：智能转速开启时自动切换到固件内置灯效（`0x44` 按温度档位 1–4 切换，颜色/动画/速率由固件决定），并与官方一致在智能模式下禁用灯光开关；
+- 灯光开 / 关（`0x46`）；
+- **智能灯效**：智能转速开启时自动切换到固件内置灯效（`0x44` 按温度档位 1–4 切换，颜色/动画/速率由固件决定），并与官方一致在智能模式下禁用灯光开关；
 - 通电自启（`0x0C`，设备侧设置为一次性写入，固件不提供回读）；
-- 开机自启（写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）。
+- 开机自启（写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，并感知任务管理器「启动应用」里的禁用标记，禁用后开关显示为关）。
 
 **连接与界面**
 
 - 双通道自动连接：USB HID（`04A0:2501`，SetupAPI + 重叠 IO）优先，蓝牙 BLE（WinRT GATT，`0xFFF0/FFF1/FFF2`）兜底；
 - 断线自动重连、3 秒保活、`0xEF` 状态推送解析；
-- 托盘常驻：左键显示/隐藏，右键菜单；`--tray` 启动后直接驻留托盘；
+- 单实例：重复启动只会把已有窗口提到前台，不会开第二个进程；
+- 托盘常驻：左键显示/隐藏，右键菜单；关闭按钮收进托盘（首次关闭弹气泡提示），`--tray` 启动后直接驻留托盘；托盘注册失败时自动重试 8 次，仍失败则退化为最小化，不会让窗口「消失」；
 - 配置持久化到 `%APPDATA%\BS1Ctl\config.ini`（上次挡位、曲线、窗口位置等）；
-- DPI 自适应（Per-Monitor V2）、Win11 深色标题栏、悬停/按下/选中三态反馈。
+- DPI 自适应、Win11 深色标题栏、悬停/按下/选中三态反馈；信息区/控制区两张卡片分组，主窗口客户区 440×480（窗口约 446×509）；「编辑转速曲线」按钮放在智能转速同一行右侧，主界面保持紧凑。
 
 ## 与官方客户端对比
 
 | | 官方 FlydigiSpaceStation | bs1ctl |
 | --- | --- | --- |
-| 安装体积 | 272.5 MB / 1051 文件 | **1 个 exe，496 KB** |
+| 安装体积 | 272.5 MB / 1051 文件 | **1 个 exe，556 KB** |
 | 运行依赖 | .NET 6 运行时、VC++、多个驱动/服务 | 无（静态 CRT） |
 | 进程 | 主程序 + LibBLE/LibHID/LibTemperatureSensor + 服务 + 驱动 | **单进程** |
 | 基础风扇/挡位控制 | 有 | 有 |
-| 自定义温度曲线 | 有 | 有 |
+| 自定义温度曲线 | 有 | 有（图表编辑器） |
 | RGB 灯效 | 有（多种模式/多灯区） | 智能灯效（固件内置）+ 灯光开关 |
 | 手柄映射 / 屏幕 / OTA / 广告 | 有 | 无 |
 | 离线可用 | 需要登录/联网更新 | **完全离线** |
@@ -65,22 +68,19 @@
 1. 从 [Releases](https://github.com/anorin527/bs1ctl/releases/latest) 下载 `bs1ctl-gui.exe`（图形界面；同页另附 `bs1ctl.exe` 命令行工具）；
 2. **先退出官方客户端**（它会独占 BLE 连接，否则本程序无法扫描到散热器）；
 3. 双击运行。散热器通过 USB 连接时走 HID，纯蓝牙时走 BLE 自动连接；
-4. 不需要时右键托盘图标 → 退出。
+4. 关闭窗口会收进托盘，不需要时右键托盘图标 → 退出。
 
 > 系统要求：Windows 10 1809+ / Windows 11（x64）。程序为单文件 GUI，不需要安装。
 
 ## 使用说明
 
-界面自上而下：
+界面自上而下分三张卡片：
 
 | 区域 | 内容 |
 | --- | --- |
-| 状态卡 | 连接状态（USB/蓝牙）、设备名、固件版本、当前转速、目标转速、当前模式 |
-| 温度卡 | CPU / GPU 温度；智能转速开关与当前目标转速；当前曲线摘要 |
-| 固定挡位 | 静音 / 标准 / 强劲 / 超频 四个按钮 |
-| 手动转速 | 实时转速滑杆（智能开启或非实时模式时自动置灰） |
-| 智能曲线 | 曲线缩略图；点「编辑曲线…」打开图表编辑窗口（横轴 20–100 °C、纵轴 1000–2700 RPM；拖动圆点调整，双击空白处添加，右键删除，可重置为官方默认曲线） |
-| 开关 | 灯光、通电自启、开机自启 |
+| 信息区 | 连接状态（USB/蓝牙，颜色圆点）、设备名、当前转速（大号字 + RPM 单位）、当前模式与目标转速、CPU / GPU 温度、错误提示 |
+| 控制区 | 固定挡位四按钮；手动实时转速滑杆（智能开启或非实时模式时置灰）；智能转速开关；「编辑转速曲线」按钮；灯光 / 通电自启 / 开机自启三个开关 |
+| 曲线编辑 | 点「编辑转速曲线」打开图表编辑窗口（横轴 20–100 °C、纵轴 1000–2700 RPM；拖动圆点调整，双击空白处添加，右键删除，可重置为官方默认曲线） |
 | 底部 | 重新连接 / 退出（退出即结束程序，关闭按钮是收进托盘） |
 
 托盘：左键切换显示/隐藏，右键菜单显示/退出。配置文件 `%APPDATA%\BS1Ctl\config.ini`。
@@ -110,10 +110,10 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 | 文件 | 大小 | 说明 |
 | --- | --- | --- |
-| `target\release\bs1ctl-gui.exe` | 507,904 B | 图形界面 + 托盘 |
-| `target\release\bs1ctl.exe` | 453,632 B | 命令行诊断工具 |
+| `target\release\bs1ctl-gui.exe` | 566,272 B | 图形界面 + 托盘 + 图标 |
+| `target\release\bs1ctl.exe` | 510,976 B | 命令行诊断工具 |
 
-构建脚本会静态链接 CRT（`RUSTFLAGS=-C target-feature=+crt-static`），因此产物不依赖 VC++ 运行库。**不需要** Windows App SDK、.NET 或任何系统级安装。
+构建脚本会静态链接 CRT（`RUSTFLAGS=-C target-feature=+crt-static`），因此产物不依赖 VC++ 运行库。**不需要** Windows App SDK、.NET 或任何系统级安装。`build.rs` 会在有 MinGW `windres` 时把 `assets/app.ico` 编进 exe（找不到 windres 时跳过图标并给出 warning，可用 `BS1CTL_NO_ICON=1` 显式关闭）。
 
 > 本项目开发环境没有可用的 crates.io TLS（schannel），依赖通过离线 vendor 目录提供；在正常网络环境下直接 `cargo build --release` 即可。离线搭建细节见 [docs/research/build-environment.md](docs/research/build-environment.md)。
 
@@ -124,7 +124,8 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 - 只用 `windows` crate 的 Win32 绑定（`Win32_Graphics_Gdi` + `GdiPlus` + `Dwm` + `WindowsAndMessaging`），没有 egui/iced/Slint 之类的 UI 框架；
 - 卡片、圆角按钮、胶囊开关用 GDI+ 路径绘制（抗锯齿），文字用 GDI `DrawTextW`（ClearType 中文）；
 - 所有控件都是命中测试出来的虚拟控件（无子窗口、无 `EDIT`），双缓冲绘制，窗口只有一个 HWND，无闪烁；
-- 设计系统：`#1B1B1B` 背景 / `#262626` 卡片 / `#4CC2FF` 强调色，12 px 圆角，字号与颜色分级，DPI 按 96 dpi 逻辑坐标缩放。
+- 设计系统：`#1B1B1B` 背景 / `#262626` 卡片 / `#4CC2FF` 强调色，圆角分级，字号与颜色分级，DPI 按 96 dpi 逻辑坐标缩放；
+- 图标是 Pillow 脚本生成的超采样矢量几何图形（`assets/icons/` 里保留了 4 个候选），`windres` 编译进 exe 作为窗口/任务栏/托盘图标。
 
 **传输层**（详见 [docs/PROTOCOL.md](docs/PROTOCOL.md)）
 
@@ -144,7 +145,11 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 bs1ctl/
 ├─ Cargo.toml             # 双 bin：bs1ctl-gui（GUI）、bs1ctl（CLI）
+├─ build.rs               # windres 编译 assets/app.rc → 图标资源
 ├─ build.ps1              # 一键构建 + 测试
+├─ assets/
+│  ├─ app.rc / app.ico    # 当前使用的图标
+│  └─ icons/              # 候选图标（png + 多尺寸 ico）
 ├─ src/
 │  ├─ lib.rs              # 核心库入口
 │  ├─ protocol.rs         # 协议帧/命令/状态解析（含单元测试）
@@ -153,10 +158,10 @@ bs1ctl/
 │  ├─ ble.rs              # BLE（WinRT GATT）
 │  ├─ device.rs           # 设备工作线程：连接/保活/状态/智能调速
 │  ├─ sensors.rs          # CPU/GPU 温度（PDH + NVML）
-│  ├─ smart.rs            # 曲线插值/平滑/滞回/限速
+│  ├─ smart.rs            # 官方曲线查表/灯效档位算法
 │  ├─ config.rs           # 配置持久化
 │  ├─ state.rs            # 共享状态与命令通道
-│  ├─ autostart.rs        # 开机自启（HKCU Run）
+│  ├─ autostart.rs        # 开机自启（HKCU Run + StartupApproved）
 │  ├─ ui/                 # 自绘深色界面：mod（窗口/托盘/交互）、painter（GDI+ 绘制）、curve（曲线编辑窗口）
 │  └─ bin/{gui.rs,cli.rs}
 ├─ docs/
@@ -172,7 +177,8 @@ bs1ctl/
 - USB HID 通道按设备固件行为实现，本仓库验证以 BLE 通道为主；
 - 通电自启无法回读，界面显示的是最后一次写入值；
 - 智能转速依赖 ACPI 热区/NVML，个别机器上可能拿不到温度（此时仅手动模式可用）；
-- 智能灯效的颜色/动画/速率由设备固件决定，程序只能选择温度档位（与官方一致）。
+- 智能灯效的颜色/动画/速率由设备固件决定，程序只能选择温度档位（与官方一致）；
+- 托盘图标依赖资源管理器；若托盘不可用（例如未登录桌面），关闭窗口会退化为最小化而不是隐藏。
 
 ## 研究资料
 
@@ -180,7 +186,8 @@ bs1ctl/
 
 - [docs/research/official-app-analysis.md](docs/research/official-app-analysis.md) — 官方客户端散热器子系统的逆向分析（架构/BLE 协议/温控算法）；
 - [docs/research/reverse-engineering.md](docs/research/reverse-engineering.md) — 逆向方法（ILSpy 反编译、字符串提取、THRM 交叉验证、HCI 抓包）；
-- [docs/research/build-environment.md](docs/research/build-environment.md) — 无管理员/离线环境搭建便携 Rust 工具链与离线依赖；\n- [docs/research/smart-mode-research.md](docs/research/smart-mode-research.md) — 官方「智能转速 + 智能灯效」的完整逆向：命令时序、0x44 字节、温度阈值与曲线数据；
+- [docs/research/build-environment.md](docs/research/build-environment.md) — 无管理员/离线环境搭建便携 Rust 工具链与离线依赖；
+- [docs/research/smart-mode-research.md](docs/research/smart-mode-research.md) — 官方「智能转速 + 智能灯效」的完整逆向：命令时序、0x44 字节、温度阈值与曲线数据；
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — 可直接用于互操作的协议说明。
 
 > 互操作性声明：本项目仅出于兼容目的对设备通信协议进行逆向与重实现，未复制官方源码或二进制；与飞智（Flydigi）官方无关联。

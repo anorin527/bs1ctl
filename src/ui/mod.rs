@@ -26,10 +26,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
+    NIF_INFO, NIIF_INFO, NIM_MODIFY,
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     NOTIFY_ICON_DATA_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    ICON_BIG, ICON_SMALL, SW_MINIMIZE, SendMessageW, WM_SETICON,
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics,
     LoadCursorW, LoadIconW, MSG, MF_STRING, PostMessageW, PostQuitMessage,
@@ -46,16 +48,20 @@ use crate::autostart;
 use crate::config::{AppConfig, LastMode};
 use crate::device::{self, WorkerHandle};
 use crate::protocol::Gear;
-use crate::smart::SmartConfig;
 use crate::state::{ConnKind, Request, Shared, UiState};
 
 use painter::{
-    center_y, colorref, contains, lparam_xy, pcw, rect, srect, spx, text_out, wide, Fonts, Painter,
+    center_y, colorref, contains, lparam_xy, pcw, rect, srect, spx, text_out, text_width, wide, Fonts,
+    Painter,
     C_ACCENT, C_ACCENT_DARK, C_ACCENT_HOVER, C_AMBER, C_BG, C_BORDER, C_BTN, C_BTN_HOVER,
     C_CARD, C_GRID, C_RED, C_TEXT, C_TEXT2, C_TEXT3, C_TRACK, DT_CENTER, DT_LEFT, DT_RIGHT,
 };
 
 pub const WINDOW_TITLE: &str = "BS1 散热器";
+/// 窗口类名（单实例检测用）。
+pub const WINDOW_CLASS: &str = "Bs1CtlMainWnd";
+/// 嵌入的图标资源 ID（assets/app.rc）。
+const APP_ICON_ID: u16 = 1;
 const WM_TRAY: u32 = WM_APP + 2;
 const TIMER_ID: usize = 1;
 const TRAY_UID: u32 = 1;
@@ -79,6 +85,29 @@ const ID_EXIT: u32 = 17;
 
 thread_local! {
     static CTX: Cell<*mut App> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// 调试日志：设置环境变量 BS1CTL_DEBUG 后写入 %TEMP%\bs1ctl-ui.log。
+fn debug_log(msg: &str) {
+    if std::env::var_os("BS1CTL_DEBUG").is_none() {
+        return;
+    }
+    use std::io::Write;
+    let path = std::env::temp_dir().join("bs1ctl-ui.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// 把文案写入固定长度的宽字符数组（如 szTip / szInfo）。
+fn fill_wide(dst: &mut [u16], s: &str) {
+    let w = wide(s);
+    let n = w.len().min(dst.len());
+    dst[..n].copy_from_slice(&w[..n]);
 }
 
 /// 当前 App 指针（供窗口过程访问）。
@@ -188,48 +217,36 @@ enum Hit {
 struct Layout {
     client_w: i32,
     client_h: i32,
-    status: RECT,
-    temp: RECT,
-    gear: RECT,
-    slider: RECT,
-    curve: RECT,
-    switches: RECT,
-    // 状态卡
+    info: RECT,
+    ctrl: RECT,
+    // 信息区
     dot: (i32, i32),
-    status_label: RECT,
     status_value: RECT,
-    device: RECT,
     firmware: RECT,
+    device: RECT,
+    device_mac: RECT,
     rpm: RECT,
-    rpm_unit: RECT,
-    target: RECT,
+    rpm_unit: (i32, i32),
     mode: RECT,
+    target: RECT,
     error: RECT,
-    // 温度卡
     cpu_label: RECT,
     cpu_value: RECT,
     gpu_label: RECT,
     gpu_value: RECT,
-    smart_label: RECT,
-    smart_pill: RECT,
-    smart_status: RECT,
-    curve_summary: RECT,
-    // 挡位卡
+    // 控制区
     gear_title: RECT,
     gear_btns: [RECT; 4],
-    // 转速卡
     slider_title: RECT,
     slider_value: RECT,
     track: RECT,
     thumb_r: i32,
-    // 曲线卡
-    curve_title: RECT,
-    edit_btn: RECT,
-    preview: RECT,
-    curve_hint: RECT,
-    // 开关卡
+    smart_label: RECT,
+    smart_pill: RECT,
     sw_label: [RECT; 3],
     sw_pill: [RECT; 3],
+    // 曲线编辑按钮（位于智能转速行）
+    edit_btn: RECT,
     // 底部
     reconnect: RECT,
     exit: RECT,
@@ -246,84 +263,59 @@ impl Layout {
             *y += h + 8.0;
             r
         };
-        let status = card(132.0, &mut y);
-        let temp = card(104.0, &mut y);
-        let gear = card(88.0, &mut y);
-        let slider = card(88.0, &mut y);
-        let curve = card(104.0, &mut y);
-        let switches = card(52.0, &mut y);
+        let info = card(210.0, &mut y);
+        let ctrl = card(198.0, &mut y);
         let bottom_y = y;
         let client_h = spx(bottom_y + 44.0, scale);
-
         let cx = |v: f32| pad + v; // 卡片内左边距 12
 
-        // ---- 状态卡 ----
-        let st = status.top as f32 / scale;
-        let status_label = srect(pad + 12.0, st + 8.0, 40.0, 22.0, scale);
-        let dot = (
-            spx(cx(54.0), scale),
-            spx(st + 19.0, scale),
-        );
-        let status_value = srect(cx(66.0), st + 8.0, 300.0, 22.0, scale);
-        let device = srect(cx(12.0), st + 32.0, 300.0, 20.0, scale);
-        let firmware = srect(cx(310.0), st + 32.0, 92.0, 20.0, scale);
-        let rpm = srect(cx(12.0), st + 52.0, 240.0, 52.0, scale);
-        let rpm_unit = srect(cx(150.0), st + 68.0, 44.0, 22.0, scale);
-        let target = srect(cx(250.0), st + 68.0, 152.0, 22.0, scale);
-        let mode = srect(cx(12.0), st + 104.0, 380.0, 20.0, scale);
-        let error = srect(cx(12.0), st + 116.0, 380.0, 14.0, scale);
+        // ---- 信息区：状态 / 设备 / 转速 / 温度 / 模式 ----
+        // 统一 12px 行距 + 14px 上下留白；左侧内容除状态圆点外全部从 x=24 起。
+        let iy = info.top as f32 / scale;
+        let dot = (spx(cx(16.0), scale), spx(iy + 25.0, scale));
+        let status_value = srect(cx(30.0), iy + 14.0, 260.0, 20.0, scale);
+        let firmware = srect(cx(290.0), iy + 15.0, 114.0, 20.0, scale);
+        let device = srect(cx(12.0), iy + 46.0, 392.0, 18.0, scale);
+        let device_mac = srect(cx(254.0), iy + 46.0, 150.0, 18.0, scale);
+        let rpm = srect(cx(12.0), iy + 76.0, 240.0, 56.0, scale);
+        let rpm_unit = (spx(cx(12.0), scale), spx(iy + 93.0, scale));
+        let target = srect(cx(254.0), iy + 92.0, 150.0, 26.0, scale);
+        let cpu_label = srect(cx(12.0), iy + 143.0, 34.0, 16.0, scale);
+        let cpu_value = srect(cx(48.0), iy + 139.0, 140.0, 24.0, scale);
+        let gpu_label = srect(cx(208.0), iy + 143.0, 34.0, 16.0, scale);
+        let gpu_value = srect(cx(244.0), iy + 139.0, 140.0, 24.0, scale);
+        let mode = srect(cx(12.0), iy + 176.0, 392.0, 20.0, scale);
+        let error = srect(cx(12.0), iy + 176.0, 392.0, 20.0, scale);
 
-        // ---- 温度/智能卡 ----
-        let tp = temp.top as f32 / scale;
-        let cpu_label = srect(cx(12.0), tp + 8.0, 80.0, 18.0, scale);
-        let cpu_value = srect(cx(12.0), tp + 25.0, 150.0, 30.0, scale);
-        let gpu_label = srect(cx(206.0), tp + 8.0, 80.0, 18.0, scale);
-        let gpu_value = srect(cx(206.0), tp + 25.0, 150.0, 30.0, scale);
-        let smart_label = srect(cx(12.0), tp + 60.0, 84.0, 24.0, scale);
-        let smart_pill = srect(cx(100.0), tp + 62.0, 44.0, 22.0, scale);
-        let smart_status = srect(cx(152.0), tp + 60.0, 226.0, 24.0, scale);
-        let curve_summary = srect(cx(12.0), tp + 84.0, 392.0, 16.0, scale);
-
-        // ---- 挡位卡 ----
-        let gp = gear.top as f32 / scale;
-        let gear_title = srect(cx(12.0), gp + 6.0, 200.0, 20.0, scale);
-        let btn_w = 90.0;
-        let btn_gap = 10.0;
+        // ---- 控制区：挡位 / 转速滑杆 / 智能开关 / 系统开关 ----
+        let cy = ctrl.top as f32 / scale;
+        let gear_title = srect(cx(12.0), cy + 10.0, 200.0, 18.0, scale);
+        // 4 个挡位按钮等宽等高，正好铺满内容宽度 392（24 → 416）
+        let btn_w = 92.0;
+        let btn_gap = 8.0;
         let mut gear_btns = [RECT::default(); 4];
         for (i, slot) in gear_btns.iter_mut().enumerate() {
-            *slot = srect(
-                cx(12.0) + spx(btn_w + btn_gap, scale) as f32 * i as f32,
-                gp + 28.0,
-                btn_w,
-                38.0,
-                scale,
-            );
+            *slot = srect(cx(12.0), cy + 32.0, btn_w, 36.0, scale);
+            slot.left += spx((btn_w + btn_gap) * i as f32, scale);
+            slot.right += spx((btn_w + btn_gap) * i as f32, scale);
         }
-
-        // ---- 转速卡 ----
-        let slp = slider.top as f32 / scale;
-        let slider_title = srect(cx(12.0), slp + 6.0, 240.0, 20.0, scale);
-        let slider_value = srect(cx(232.0), slp + 4.0, 172.0, 24.0, scale);
-        let track = srect(cx(22.0), slp + 51.0, 370.0, 10.0, scale);
-        let thumb_r = spx(8.0, scale);
-
-        // ---- 曲线卡 ----
-        let cv = curve.top as f32 / scale;
-        let curve_title = srect(cx(12.0), cv + 6.0, 200.0, 20.0, scale);
-        let edit_btn = srect(pad + inner - 12.0 - 96.0, cv + 4.0, 96.0, 26.0, scale);
-        let preview = srect(cx(12.0), cv + 36.0, 392.0, 46.0, scale);
-        let curve_hint = srect(cx(12.0), cv + 84.0, 392.0, 16.0, scale);
-
-        // ---- 开关卡 ----
-        let swp = switches.top as f32 / scale;
+        let slider_title = srect(cx(12.0), cy + 80.0, 240.0, 20.0, scale);
+        let slider_value = srect(cx(232.0), cy + 78.0, 172.0, 24.0, scale);
+        // 滑杆与文字内容左右对齐：24 → 416
+        let track = srect(cx(12.0), cy + 106.0, inner - 24.0, 10.0, scale);
+        let thumb_r = spx(9.0, scale);
+        let smart_label = srect(cx(12.0), cy + 128.0, 100.0, 24.0, scale);
+        let smart_pill = srect(cx(84.0), cy + 130.0, 44.0, 22.0, scale);
+        let edit_btn = srect(pad + inner - 12.0 - 104.0, cy + 128.0, 104.0, 26.0, scale);
+        // 三个系统开关：组宽 = 文字宽 + 8 + 胶囊 42，剩余空间三等分成组间距，
+        // 这样三组整体铺满 24..416，组间距一致。
+        let sw_label_x = [12.0f32, 141.0, 298.0];
+        let sw_pill_x = [48.0f32, 205.0, 362.0];
         let mut sw_label = [RECT::default(); 3];
         let mut sw_pill = [RECT::default(); 3];
-        let item_w = 122.0;
-        let item_gap = 12.0;
         for i in 0..3 {
-            let x = cx(12.0) + (item_w + item_gap) * i as f32;
-            sw_label[i] = srect(x, swp + 15.0, 68.0, 22.0, scale);
-            sw_pill[i] = srect(x + 70.0, swp + 15.0, 44.0, 22.0, scale);
+            sw_label[i] = srect(cx(sw_label_x[i]), cy + 162.0, 80.0, 22.0, scale);
+            sw_pill[i] = srect(cx(sw_pill_x[i]), cy + 162.0, 42.0, 22.0, scale);
         }
 
         // ---- 底部 ----
@@ -333,42 +325,33 @@ impl Layout {
         Layout {
             client_w,
             client_h,
-            status,
-            temp,
-            gear,
-            slider,
-            curve,
-            switches,
+            info,
+            ctrl,
             dot,
-            status_label,
             status_value,
-            device,
             firmware,
+            device,
+            device_mac,
             rpm,
             rpm_unit,
-            target,
             mode,
+            target,
             error,
             cpu_label,
             cpu_value,
             gpu_label,
             gpu_value,
-            smart_label,
-            smart_pill,
-            smart_status,
-            curve_summary,
             gear_title,
             gear_btns,
             slider_title,
             slider_value,
             track,
             thumb_r,
-            curve_title,
-            edit_btn,
-            preview,
-            curve_hint,
+            smart_label,
+            smart_pill,
             sw_label,
             sw_pill,
+            edit_btn,
             reconnect,
             exit,
         }
@@ -439,6 +422,8 @@ pub(crate) struct App {
     pub(crate) hwnd: HWND,
     hicon: HICON,
     tray_added: bool,
+    tray_retries: u8,
+    balloon_shown: bool,
     pub(crate) scale: f32,
     pub(crate) fonts: Fonts,
     bg_brush: HBRUSH,
@@ -525,6 +510,8 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
             hwnd: HWND::default(),
             hicon: HICON::default(),
             tray_added: false,
+            tray_retries: 0,
+            balloon_shown: false,
             scale,
             fonts: Fonts::new(scale),
             bg_brush: CreateSolidBrush(colorref(C_BG)),
@@ -549,7 +536,11 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
                 return 1;
             }
         };
-        app.hicon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        app.hicon = LoadIconW(
+            Some(HINSTANCE(hinstance.0)),
+            PCWSTR::from_raw(APP_ICON_ID as usize as *const u16),
+        )
+        .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
 
         let class_name = wide("Bs1CtlMainWnd");
         let title = wide(WINDOW_TITLE);
@@ -615,6 +606,18 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
         };
         app.hwnd = hwnd;
         CTX.with(|c| c.set(&mut *app as *mut App));
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(app.hicon.0 as isize)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(app.hicon.0 as isize)),
+        );
 
         // Win11 深色标题栏
         let dark: i32 = 1;
@@ -625,10 +628,16 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
             std::mem::size_of::<i32>() as u32,
         );
 
+        app.tray_retries = 8;
         app.add_tray();
         let _ = SetTimer(Some(hwnd), TIMER_ID, 300, None);
 
         if !start_hidden {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+        } else if !app.tray_added {
+            // 托盘不可用时不能静默隐藏（否则用户无处点开），退化为显示主窗口。
+            debug_log("tray: 启动时托盘不可用，改为显示主窗口（--tray 失效）");
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
         }
@@ -699,10 +708,38 @@ impl App {
     }
 
     unsafe fn add_tray(&mut self) {
+        if self.tray_added {
+            return;
+        }
         let data = self.tray_data(NIF_MESSAGE | NIF_ICON | NIF_TIP);
         if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
             self.tray_added = true;
+            self.tray_retries = 0;
+            debug_log("tray: NIM_ADD 成功");
+        } else {
+            self.tray_retries = self.tray_retries.saturating_sub(1);
+            let err = windows::Win32::Foundation::GetLastError();
+            debug_log(&format!(
+                "tray: NIM_ADD 失败 err={} cbSize={} struct={} hwnd={:?} icon={:?}",
+                err.0,
+                data.cbSize,
+                std::mem::size_of::<NOTIFYICONDATAW>(),
+                self.hwnd.0,
+                self.hicon.0
+            ));
         }
+    }
+
+    /// 托盘气泡提示（关闭窗口首次收进托盘时提示一次）。
+    unsafe fn show_balloon(&mut self, title: &str, text: &str) {
+        if !self.tray_added {
+            return;
+        }
+        let mut data = self.tray_data(NIF_INFO);
+        data.dwInfoFlags = NIIF_INFO;
+        fill_wide(&mut data.szInfoTitle, title);
+        fill_wide(&mut data.szInfo, text);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 
     unsafe fn remove_tray(&mut self) {
@@ -805,7 +842,6 @@ impl App {
         let scale = self.scale;
         let lay = &self.lay;
         let state = self.shared.lock().clone();
-        let cfg = self.cfg.lock().unwrap();
 
         // 背景
         let full = rect(0, 0, lay.client_w, lay.client_h);
@@ -814,16 +850,8 @@ impl App {
         let smart_on = state.smart_enabled && state.smart_available;
         let slider_enabled = state.realtime && !smart_on;
         let slider_value = self.current_slider_value().clamp(UI_MIN_RPM, UI_MAX_RPM);
-
         if let Some(p) = Painter::new(hdc) {
-            for card in [
-                lay.status,
-                lay.temp,
-                lay.gear,
-                lay.slider,
-                lay.curve,
-                lay.switches,
-            ] {
+            for card in [lay.info, lay.ctrl] {
                 p.fill_round(card, 10.0 * scale, C_CARD);
                 p.stroke_round(card, 10.0 * scale, 1.0 * scale, C_BORDER);
             }
@@ -855,24 +883,30 @@ impl App {
             }
 
             // 智能胶囊
-            let pill_on = smart_on;
             p.fill_round(
                 lay.smart_pill,
                 (lay.smart_pill.bottom - lay.smart_pill.top) as f32 / 2.0,
-                if pill_on { C_ACCENT } else { C_TRACK },
+                if smart_on { C_ACCENT } else { C_TRACK },
             );
-            let knob_x = if pill_on {
+            let knob_x = if smart_on {
                 lay.smart_pill.right - spx(11.0, scale)
             } else {
                 lay.smart_pill.left + spx(11.0, scale)
             };
-            let knob_y = center_y(&lay.smart_pill);
-            p.fill_circle(knob_x, knob_y, (lay.smart_pill.bottom - lay.smart_pill.top) as f32 / 2.0 - 3.0 * scale, 0xFFFFFFFF);
+            p.fill_circle(
+                knob_x,
+                center_y(&lay.smart_pill),
+                (lay.smart_pill.bottom - lay.smart_pill.top) as f32 / 2.0 - 3.0 * scale,
+                0xFFFFFFFF,
+            );
 
-            // 开关胶囊
-            let switch_on = [state.rgb_on, state.power_on_start, autostart::autostart_enabled()];
+            // 开关胶囊（智能模式下灯光开关禁用）
+            let switch_on = [
+                state.rgb_on,
+                state.power_on_start,
+                autostart::autostart_enabled(),
+            ];
             for (i, r) in lay.sw_pill.iter().enumerate() {
-                // 官方在智能模式下强制「智能灯效」，灯光开关不可用（置灰）。
                 let disabled = i == 0 && smart_on;
                 let on = switch_on[i] && !disabled;
                 p.fill_round(
@@ -886,7 +920,11 @@ impl App {
                         C_TRACK
                     },
                 );
-                let kx = if on { r.right - spx(11.0, scale) } else { r.left + spx(11.0, scale) };
+                let kx = if on {
+                    r.right - spx(10.0, scale)
+                } else {
+                    r.left + spx(10.0, scale)
+                };
                 p.fill_circle(
                     kx,
                     center_y(r),
@@ -908,9 +946,7 @@ impl App {
                     } else {
                         C_ACCENT
                     }
-                } else if pressed {
-                    C_BTN_HOVER
-                } else if hovered {
+                } else if pressed || hovered {
                     C_BTN_HOVER
                 } else {
                     C_BTN
@@ -950,31 +986,24 @@ impl App {
                 cx,
                 center_y(&lay.track),
                 lay.thumb_r as f32,
-                if slider_enabled { C_ACCENT_HOVER } else { 0xFF5A5A5A },
-            );
-
-            // 曲线缩略图
-            draw_curve_preview(
-                &p,
-                lay.preview,
-                &cfg.smart_curve
-                    .clone()
-                    .unwrap_or_else(|| crate::smart::DEFAULT_CURVE.to_vec()),
-                scale,
+                if slider_enabled {
+                    C_ACCENT_HOVER
+                } else {
+                    0xFF5A5A5A
+                },
             );
         }
 
         // ---- 文本 ----
         let f = &self.fonts;
-        text_out(hdc, "状态", lay.status_label, f.small, C_TEXT2, DT_LEFT);
-        text_out(hdc, state.conn.label_zh(), lay.status_value, f.small, C_TEXT, DT_LEFT);
-
-        let device = match state.conn {
-            ConnKind::Ble | ConnKind::Hid => state.device.clone(),
-            ConnKind::Connecting => "正在搜索 Flydigi BS1…".to_string(),
-            ConnKind::Off => "打开散热器并退出官方客户端后自动连接".to_string(),
-        };
-        text_out(hdc, &device, lay.device, f.small, C_TEXT3, DT_LEFT);
+        text_out(
+            hdc,
+            state.conn.label_zh(),
+            lay.status_value,
+            f.small,
+            C_TEXT,
+            DT_LEFT,
+        );
         if !state.firmware.is_empty() {
             text_out(
                 hdc,
@@ -986,24 +1015,49 @@ impl App {
             );
         }
 
+        let (device_name, device_mac) = split_device(&state.device);
+        match state.conn {
+            ConnKind::Ble | ConnKind::Hid => {
+                text_out(hdc, &device_name, lay.device, f.normal, C_TEXT2, DT_LEFT);
+                if !device_mac.is_empty() {
+                    text_out(hdc, &device_mac, lay.device_mac, f.tiny, C_TEXT3, DT_RIGHT);
+                }
+            }
+            ConnKind::Connecting => text_out(
+                hdc,
+                "正在搜索 Flydigi BS1…",
+                lay.device,
+                f.small,
+                C_TEXT3,
+                DT_LEFT,
+            ),
+            ConnKind::Off => text_out(
+                hdc,
+                "打开散热器并退出官方客户端后自动连接",
+                lay.device,
+                f.small,
+                C_TEXT3,
+                DT_LEFT,
+            ),
+        }
+
         let rpm_text = if matches!(state.conn, ConnKind::Off) {
             "—".to_string()
         } else {
             state.current_rpm.to_string()
         };
         text_out(hdc, &rpm_text, lay.rpm, f.huge, C_TEXT, DT_LEFT);
-        text_out(hdc, "RPM", lay.rpm_unit, f.small, C_TEXT3, DT_LEFT);
-        text_out(
-            hdc,
-            &format!("目标 {} RPM", state.target_rpm),
-            lay.target,
-            f.small,
-            C_TEXT2,
-            DT_RIGHT,
+        let num_w = text_width(hdc, &rpm_text, f.huge);
+        let unit = rect(
+            lay.rpm_unit.0 + num_w + spx(8.0, scale),
+            lay.rpm_unit.1,
+            spx(64.0, scale),
+            spx(22.0, scale),
         );
+        text_out(hdc, "RPM", unit, f.small, C_TEXT3, DT_LEFT);
 
         let mode = if smart_on {
-            format!("模式：智能转速（目标 {} RPM）", state.smart_target_rpm)
+            "模式：智能转速".to_string()
         } else if state.realtime {
             "模式：实时转速（手动）".to_string()
         } else if let Some(gear) = state.gear {
@@ -1011,10 +1065,19 @@ impl App {
         } else {
             "模式：—".to_string()
         };
-        text_out(hdc, &mode, lay.mode, f.small, C_TEXT2, DT_LEFT);
-
-        if !state.last_error.is_empty() {
-            text_out(hdc, &state.last_error, lay.error, f.tiny, C_RED, DT_LEFT);
+        text_out(
+            hdc,
+            &format!("目标 {} RPM", state.target_rpm),
+            lay.target,
+            f.medium,
+            C_TEXT2,
+            DT_RIGHT,
+        );
+        if !state.last_error.is_empty() && !matches!(state.conn, ConnKind::Ble | ConnKind::Hid) {
+            // 未连上时用整行显示错误原因（比模式信息更有用）
+            text_out(hdc, &state.last_error, lay.error, f.small, C_RED, DT_LEFT);
+        } else {
+            text_out(hdc, &mode, lay.mode, f.small, C_TEXT2, DT_LEFT);
         }
 
         text_out(hdc, "CPU", lay.cpu_label, f.tiny, C_TEXT3, DT_LEFT);
@@ -1022,7 +1085,7 @@ impl App {
             hdc,
             &fmt_temp(state.cpu_temp_c),
             lay.cpu_value,
-            f.big,
+            f.medium,
             C_TEXT,
             DT_LEFT,
         );
@@ -1031,38 +1094,8 @@ impl App {
             hdc,
             &fmt_temp(state.gpu_temp_c),
             lay.gpu_value,
-            f.big,
+            f.medium,
             C_TEXT,
-            DT_LEFT,
-        );
-
-        text_out(hdc, "智能转速", lay.smart_label, f.normal, C_TEXT, DT_LEFT);
-        let smart_status = if !state.smart_available {
-            "温度传感器不可用".to_string()
-        } else if smart_on {
-            format!("目标 {} RPM", state.smart_target_rpm)
-        } else {
-            "已关闭".to_string()
-        };
-        text_out(
-            hdc,
-            &smart_status,
-            lay.smart_status,
-            f.small,
-            if state.smart_available { C_ACCENT } else { C_TEXT3 },
-            DT_RIGHT,
-        );
-        let curve_text = SmartConfig::curve_to_string(
-            &cfg.smart_curve
-                .clone()
-                .unwrap_or_else(|| crate::smart::DEFAULT_CURVE.to_vec()),
-        );
-        text_out(
-            hdc,
-            &format!("曲线：{curve_text}"),
-            lay.curve_summary,
-            f.tiny,
-            C_TEXT3,
             DT_LEFT,
         );
 
@@ -1080,7 +1113,7 @@ impl App {
             );
         }
 
-        text_out(hdc, "手动转速", lay.slider_title, f.small, C_TEXT2, DT_LEFT);
+        text_out(hdc, "手动转速", lay.slider_title, f.normal, C_TEXT, DT_LEFT);
         text_out(
             hdc,
             &format!("{slider_value} RPM"),
@@ -1090,16 +1123,7 @@ impl App {
             DT_RIGHT,
         );
 
-        text_out(hdc, "智能曲线", lay.curve_title, f.small, C_TEXT2, DT_LEFT);
-        text_out(hdc, "编辑曲线…", lay.edit_btn, f.small, C_TEXT, DT_CENTER);
-        text_out(
-            hdc,
-            "20–100°C 温度 → 1000–2700 RPM（官方 BS1 曲线）；曲线越靠上转速越高",
-            lay.curve_hint,
-            f.tiny,
-            C_TEXT3,
-            DT_LEFT,
-        );
+        text_out(hdc, "智能转速", lay.smart_label, f.normal, C_TEXT, DT_LEFT);
 
         let sw_labels = ["灯光", "通电自启", "开机自启"];
         for (i, label) in sw_labels.iter().enumerate() {
@@ -1114,39 +1138,26 @@ impl App {
             );
         }
 
+        text_out(hdc, "编辑转速曲线", lay.edit_btn, f.small, C_TEXT, DT_CENTER);
+
         text_out(hdc, "重新连接", lay.reconnect, f.small, C_TEXT, DT_CENTER);
         text_out(hdc, "退出", lay.exit, f.small, C_ACCENT_DARK, DT_CENTER);
     }
 }
 
-unsafe fn draw_curve_preview(p: &Painter, r: RECT, curve: &[(f32, u16)], scale: f32) {
-    let inner = RECT {
-        left: r.left + spx(6.0, scale),
-        top: r.top + spx(4.0, scale),
-        right: r.right - spx(6.0, scale),
-        bottom: r.bottom - spx(4.0, scale),
-    };
-    if inner.right <= inner.left || inner.bottom <= inner.top {
-        return;
+/// 把 "Flydigi BS1 (00:11:22:33:44:55)" 拆成名称和 MAC。
+fn split_device(device: &str) -> (String, String) {
+    if let Some(idx) = device.find(" (") {
+        if let Some(end) = device.rfind(')') {
+            if end > idx + 2 {
+                return (
+                    device[..idx].trim().to_string(),
+                    device[idx + 2..end].trim().to_string(),
+                );
+            }
+        }
     }
-    // 基线
-    p.dashed_h(inner.left, inner.right, center_y(&inner), C_GRID, 4, 5);
-    const T_MIN: f32 = 20.0;
-    const T_MAX: f32 = 100.0;
-    const R_MIN: f32 = crate::smart::DEFAULT_MIN_RPM as f32;
-    const R_MAX: f32 = crate::smart::DEFAULT_MAX_RPM as f32;
-    let mut pts = Vec::with_capacity(curve.len());
-    for &(t, rpm) in curve {
-        let tx = ((t.clamp(T_MIN, T_MAX) - T_MIN) / (T_MAX - T_MIN)).clamp(0.0, 1.0);
-        let ry = ((rpm as f32 - R_MIN) / (R_MAX - R_MIN)).clamp(0.0, 1.0);
-        let x = inner.left + (tx * (inner.right - inner.left) as f32) as i32;
-        let y = inner.bottom - (ry * (inner.bottom - inner.top) as f32) as i32;
-        pts.push((x, y));
-    }
-    p.polyline(&pts, 2.0 * scale, C_ACCENT);
-    for (x, y) in pts {
-        p.fill_circle(x, y, 2.5 * scale, C_ACCENT);
-    }
+    (device.to_string(), String::new())
 }
 
 pub(crate) fn fmt_temp(t: Option<f32>) -> String {
@@ -1348,6 +1359,9 @@ unsafe extern "system" fn wndproc(
                     app.view = view;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+                if !app.tray_added && app.tray_retries > 0 {
+                    app.add_tray();
+                }
             }
             LRESULT(0)
         }
@@ -1392,8 +1406,15 @@ unsafe extern "system" fn wndproc(
             if app.exit_requested {
                 app.remove_tray();
                 PostQuitMessage(0);
-            } else {
+            } else if app.tray_added {
                 app.show_main(false);
+                if !app.balloon_shown {
+                    app.balloon_shown = true;
+                    app.show_balloon("BS1 散热器", "已最小化到托盘，点击托盘图标可重新打开");
+                }
+            } else {
+                // 托盘不可用时退化为最小化，避免窗口消失后无法恢复。
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }
             LRESULT(0)
         }

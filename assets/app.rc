@@ -1,0 +1,2 @@
+// bs1ctl 应用图标（ID 1，供 LoadIconW / 资源管理器 / 任务栏使用）
+1 ICON "app.ico"
