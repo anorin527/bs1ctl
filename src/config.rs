@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use crate::protocol::Gear;
+use crate::rgb::{LightSettings, Rgb, RgbMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastMode {
@@ -19,6 +20,8 @@ pub struct AppConfig {
     pub smart_enabled: bool,
     /// 智能转速曲线覆盖（None = 使用内置默认曲线）。
     pub smart_curve: Option<Vec<(f32, u16)>>,
+    /// 自定义灯效设置（非智能模式）。
+    pub light: LightSettings,
     /// 窗口位置（i32::MIN 表示未记录）。
     pub win_x: i32,
     pub win_y: i32,
@@ -33,6 +36,7 @@ impl Default for AppConfig {
             power_on_start: false,
             smart_enabled: false,
             smart_curve: None,
+            light: LightSettings::default(),
             win_x: i32::MIN,
             win_y: i32::MIN,
             win_visible: true,
@@ -70,6 +74,15 @@ impl AppConfig {
                 "power_on_start" => cfg.power_on_start = value == "1",
                 "smart_enabled" => cfg.smart_enabled = value == "1",
                 "smart_curve" => cfg.smart_curve = crate::smart::SmartConfig::parse_curve(value),
+                "light_mode" => cfg.light.mode = RgbMode::from_u8(value.parse().unwrap_or(0)),
+                "light_color" => {
+                    if let Some((r, g, b)) = parse_color(value) {
+                        cfg.light.color = Rgb::new(r, g, b);
+                    }
+                }
+                "light_brightness" => {
+                    cfg.light.brightness = value.parse::<u8>().unwrap_or(100).min(100)
+                }
                 "win_x" => cfg.win_x = value.parse().unwrap_or(i32::MIN),
                 "win_y" => cfg.win_y = value.parse().unwrap_or(i32::MIN),
                 "win_visible" => cfg.win_visible = value != "0",
@@ -101,9 +114,23 @@ impl AppConfig {
         if self.win_x != i32::MIN && self.win_y != i32::MIN {
             out.push_str(&format!("win_x={}\nwin_y={}\n", self.win_x, self.win_y));
         }
+        out.push_str(&format!("light_mode={}\n", self.light.mode as u8));
+        out.push_str(&format!(
+            "light_color={},{},{}\n",
+            self.light.color.r, self.light.color.g, self.light.color.b
+        ));
+        out.push_str(&format!("light_brightness={}\n", self.light.brightness));
         out.push_str(&format!("win_visible={}\n", self.win_visible as u8));
         let _ = fs::write(config_path(), out);
     }
+}
+
+fn parse_color(value: &str) -> Option<(u8, u8, u8)> {
+    let mut parts = value.split(',');
+    let r = parts.next()?.trim().parse().ok()?;
+    let g = parts.next()?.trim().parse().ok()?;
+    let b = parts.next()?.trim().parse().ok()?;
+    Some((r, g, b))
 }
 
 fn parse_last_mode(value: &str) -> Option<LastMode> {

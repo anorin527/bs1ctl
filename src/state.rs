@@ -6,7 +6,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::protocol::{Gear, SmartStartStop};
+use crate::protocol::{Gear, PowerMode, SmartStartStop};
+use crate::rgb::LightSettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnKind {
@@ -52,8 +53,24 @@ pub struct UiState {
     pub smart_enabled: bool,
     /// 智能控制最近一次下发的目标转速。
     pub smart_target_rpm: u16,
+    /// 供电模式（5V / 9V / 20V），来自 0xEF 状态帧。
+    pub power_mode: PowerMode,
     /// 温度传感器是否有可用来源。
     pub smart_available: bool,
+    /// 当前灯效设置（非智能模式）。
+    pub light: LightSettings,
+}
+
+impl UiState {
+    /// 当前供电下可用的最高转速。
+    pub fn power_max_rpm(&self) -> u16 {
+        self.power_mode.max_rpm()
+    }
+
+    /// 当前供电是否允许超频挡。
+    pub fn turbo_allowed(&self) -> bool {
+        self.power_mode.turbo_allowed()
+    }
 }
 
 impl Default for UiState {
@@ -76,7 +93,9 @@ impl Default for UiState {
             gpu_temp_c: None,
             smart_enabled: false,
             smart_target_rpm: 0,
+            power_mode: PowerMode::Unknown,
             smart_available: false,
+            light: LightSettings::default(),
         }
     }
 }
@@ -88,6 +107,8 @@ pub enum Request {
     SetRgb(bool),
     SetPowerOnStart(bool),
     SetSmart(bool),
+    /// 设置自定义灯效（模式 + 颜色 + 亮度）。
+    SetLight(LightSettings),
     /// 断开并重新连接。
     Reconnect,
     Shutdown,

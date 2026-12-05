@@ -40,7 +40,13 @@ pub const CURVE_TITLE: &str = "智能转速曲线 · BS1 散热器";
 const PLOT_TEMP_MIN: f32 = 20.0;
 const PLOT_TEMP_MAX: f32 = 100.0;
 const PLOT_RPM_MIN: f32 = crate::smart::DEFAULT_MIN_RPM as f32;
-const PLOT_RPM_MAX: f32 = crate::smart::DEFAULT_MAX_RPM as f32;
+/// 曲线编辑页的 Y 轴上限：随当前供电模式变化（5V=2700，9V/20V=3000）。
+static PLOT_RPM_MAX: std::sync::atomic::AtomicU16 =
+    std::sync::atomic::AtomicU16::new(crate::smart::DEFAULT_MAX_RPM);
+
+fn plot_rpm_max() -> f32 {
+    PLOT_RPM_MAX.load(std::sync::atomic::Ordering::Relaxed) as f32
+}
 const HIT_RADIUS: f32 = 12.0;
 
 // ---------------------------------------------------------------------------
@@ -60,6 +66,8 @@ pub struct CurveState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CurveButton {
     Reset,
+    Official,
+    Gentle,
     Cancel,
     Apply,
 }
@@ -87,6 +95,8 @@ struct CurveLayout {
     client_h: i32,
     plot: RECT,
     reset: RECT,
+    official: RECT,
+    gentle: RECT,
     cancel: RECT,
     apply: RECT,
     info: RECT,
@@ -99,7 +109,9 @@ impl CurveLayout {
         let client_h = spx(496.0, scale);
         let plot = srect(64.0, 84.0, 468.0, 288.0, scale);
         let btn_y = client_h as f32 / scale - 62.0;
-        let reset = srect(24.0, btn_y, 128.0, 34.0, scale);
+        let reset = srect(24.0, btn_y, 100.0, 34.0, scale);
+        let official = srect(132.0, btn_y, 80.0, 34.0, scale);
+        let gentle = srect(220.0, btn_y, 80.0, 34.0, scale);
         let apply = srect(560.0 - 24.0 - 104.0, btn_y, 104.0, 34.0, scale);
         let cancel = srect(560.0 - 24.0 - 104.0 - 12.0 - 96.0, btn_y, 96.0, 34.0, scale);
         let info = srect(24.0, btn_y - 30.0, 512.0, 22.0, scale);
@@ -109,6 +121,8 @@ impl CurveLayout {
             client_h,
             plot,
             reset,
+            official,
+            gentle,
             cancel,
             apply,
             info,
@@ -122,6 +136,8 @@ impl CurveLayout {
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn open(app: &mut App) {
+    // 智能曲线上限固定为官方 BS1 的 2700 RPM（3000 只用于固定超频挡）。
+    PLOT_RPM_MAX.store(crate::smart::DEFAULT_MAX_RPM, std::sync::atomic::Ordering::Relaxed);
     if app.curve.hwnd == HWND::default() {
         if let Err(err) = create_window(app) {
             app.set_error(&format!("无法打开曲线编辑窗口：{err}"));
@@ -267,7 +283,7 @@ fn normalize(points: &mut Vec<(f32, u16)>) {
     let mut deduped: Vec<(f32, u16)> = Vec::with_capacity(points.len());
     for &(t, rpm) in points.iter() {
         let t = t.clamp(PLOT_TEMP_MIN, PLOT_TEMP_MAX);
-        let rpm = rpm.clamp(crate::smart::DEFAULT_MIN_RPM, crate::smart::DEFAULT_MAX_RPM);
+        let rpm = rpm.clamp(PLOT_RPM_MIN as u16, plot_rpm_max() as u16);
         match deduped.last_mut() {
             Some(last) if (last.0 - t).abs() < 0.5 => last.1 = rpm,
             _ => deduped.push((t, rpm)),
@@ -295,7 +311,7 @@ fn x_to_temp(plot: &RECT, x: i32) -> f32 {
 fn y_to_rpm(plot: &RECT, y: i32) -> f32 {
     let h = (plot.bottom - plot.top).max(1) as f32;
     let ratio = ((plot.bottom - y) as f32 / h).clamp(0.0, 1.0);
-    PLOT_RPM_MIN + ratio * (PLOT_RPM_MAX - PLOT_RPM_MIN)
+    PLOT_RPM_MIN + ratio * (plot_rpm_max() - PLOT_RPM_MIN)
 }
 
 fn point_xy(plot: &RECT, t: f32, rpm: u16) -> (i32, i32) {
@@ -305,7 +321,7 @@ fn point_xy(plot: &RECT, t: f32, rpm: u16) -> (i32, i32) {
         + ((t.clamp(PLOT_TEMP_MIN, PLOT_TEMP_MAX) - PLOT_TEMP_MIN) / (PLOT_TEMP_MAX - PLOT_TEMP_MIN))
             * w;
     let y = plot.bottom as f32
-        - ((rpm as f32 - PLOT_RPM_MIN) / (PLOT_RPM_MAX - PLOT_RPM_MIN)).clamp(0.0, 1.0) * h;
+        - ((rpm as f32 - PLOT_RPM_MIN) / (plot_rpm_max() - PLOT_RPM_MIN)).clamp(0.0, 1.0) * h;
     (x.round() as i32, y.round() as i32)
 }
 
@@ -348,13 +364,13 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
         hdc,
         "智能转速曲线",
         srect(24.0, 18.0, 300.0, 30.0, scale),
-        fonts.medium,
+        fonts.normal,
         C_TEXT,
         0,
     );
     text_out(
         hdc,
-        "温度越高，目标转速越高；拖动圆点调整，双击空白处添加，右键删除",
+        "拖动圆点调整 · 双击空白处添加 · 右键删除；下方可一键载入官方曲线",
         srect(24.0, 44.0, 512.0, 20.0, scale),
         fonts.tiny,
         C_TEXT3,
@@ -397,7 +413,7 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
             painter.dashed_h(plot.left, plot.right, y, C_GRID, 4, 4);
         }
         let mut rpm = PLOT_RPM_MIN + 200.0;
-        while rpm <= PLOT_RPM_MAX + 0.01 {
+        while rpm <= plot_rpm_max() + 0.01 {
             let y = point_xy(&plot, PLOT_TEMP_MIN, rpm as u16).1;
             painter.dashed_h(plot.left, plot.right, y, C_GRID_HI_VALUE, 4, 4);
             text_out(
@@ -463,6 +479,30 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
             &layout.reset,
             "重置默认",
             curve.pressed == Some(CurveButton::Reset),
+            false,
+            scale,
+            fonts,
+            C_BTN,
+            C_BTN_HOVER,
+        );
+        draw_button(
+            &painter,
+            hdc,
+            &layout.official,
+            "官方",
+            curve.pressed == Some(CurveButton::Official),
+            false,
+            scale,
+            fonts,
+            C_BTN,
+            C_BTN_HOVER,
+        );
+        draw_button(
+            &painter,
+            hdc,
+            &layout.gentle,
+            "温和",
+            curve.pressed == Some(CurveButton::Gentle),
             false,
             scale,
             fonts,
@@ -586,6 +626,12 @@ pub(super) unsafe extern "system" fn wndproc(
             } else if contains(&layout.reset, x, y) {
                 app.curve.pressed = Some(CurveButton::Reset);
                 invalidate_curve(hwnd);
+            } else if contains(&layout.official, x, y) {
+                app.curve.pressed = Some(CurveButton::Official);
+                invalidate_curve(hwnd);
+            } else if contains(&layout.gentle, x, y) {
+                app.curve.pressed = Some(CurveButton::Gentle);
+                invalidate_curve(hwnd);
             } else if contains(&layout.plot, x, y) {
                 if let Some(index) = hit_point(&app.curve.points, &layout.plot, x, y, scale) {
                     app.curve.drag = Some(index);
@@ -629,6 +675,8 @@ pub(super) unsafe extern "system" fn wndproc(
                 }
                 let cursor = if hover.is_some()
                     || contains(&layout.reset, x, y)
+                    || contains(&layout.official, x, y)
+                    || contains(&layout.gentle, x, y)
                     || contains(&layout.cancel, x, y)
                     || contains(&layout.apply, x, y)
                 {
@@ -674,12 +722,16 @@ pub(super) unsafe extern "system" fn wndproc(
                         CurveButton::Apply => contains(&layout.apply, x, y),
                         CurveButton::Cancel => contains(&layout.cancel, x, y),
                         CurveButton::Reset => contains(&layout.reset, x, y),
+                        CurveButton::Official => contains(&layout.official, x, y),
+                        CurveButton::Gentle => contains(&layout.gentle, x, y),
                     };
                     invalidate_curve(hwnd);
                     if inside {
                         match button {
                             CurveButton::Apply => {
-                                app.apply_curve(&app.curve.points.clone());
+                                let mut points = app.curve.points.clone();
+                                normalize(&mut points);
+                                app.apply_curve(&points);
                                 close(app);
                                 invalidate_main();
                             }
@@ -689,6 +741,20 @@ pub(super) unsafe extern "system" fn wndproc(
                             CurveButton::Reset => {
                                 app.curve.points = crate::smart::DEFAULT_CURVE.to_vec();
                                 app.curve.status = curve_status(&app.curve.points, None);
+                                invalidate_curve(hwnd);
+                            }
+                            CurveButton::Official => {
+                                app.curve.points = crate::smart::OFFICIAL_CONFIG_CURVE.to_vec();
+                                app.curve.status =
+                                    "已载入官方配置文件曲线（60°C→2100），点「应用」生效"
+                                        .to_string();
+                                invalidate_curve(hwnd);
+                            }
+                            CurveButton::Gentle => {
+                                app.curve.points = crate::smart::OFFICIAL_FALLBACK_CURVE.to_vec();
+                                app.curve.status =
+                                    "已载入官方内置温和曲线（60°C→1600），点「应用」生效"
+                                        .to_string();
                                 invalidate_curve(hwnd);
                             }
                         }
