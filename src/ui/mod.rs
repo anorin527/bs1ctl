@@ -89,17 +89,24 @@ thread_local! {
 /// 托盘问题日志：写到 %LOCALAPPDATA%\Bs1Ctl\tray.log（便于真机排查）。
 fn write_tray_log(line: &str) {
     use std::io::Write;
-    let dir = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("Bs1Ctl"));
-    if let Some(dir) = dir {
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("tray.log"))
-        {
+    // 依次尝试：exe 同目录（最可靠）、%LOCALAPPDATA%\Bs1Ctl、%TEMP%。
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("bs1ctl-tray.log"));
+        }
+    }
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(std::path::PathBuf::from(dir).join("Bs1Ctl").join("tray.log"));
+    }
+    candidates.push(std::env::temp_dir().join("bs1ctl-tray.log"));
+    for path in candidates {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(file, "{line}");
+            return;
         }
     }
 }
