@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{AppConfig, LastMode};
 use crate::protocol::{self, Gear};
+use crate::rgb::{self, LightSettings, RgbMode};
 use crate::sensors::Sensors;
 use crate::smart::{self, SmartConfig, SmartController, SAMPLE_INTERVAL};
 use crate::state::{ConnKind, Request, Shared};
@@ -14,6 +15,8 @@ use crate::transport::{self, ReadResult, Transport};
 
 /// 实时模式切换后给固件的消化时间。
 const MODE_SWITCH_DELAY: Duration = Duration::from_millis(50);
+/// 超频专用灯效（官方 0x44 单字节模式 5）。
+const TURBO_LIGHT_MODE: u8 = 5;
 /// 保活间隔。
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
 /// 读超时（同时决定请求处理与保活的响应粒度）。
@@ -53,6 +56,12 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
     // 启动后立刻采样一次温度，界面不必等到第一个采样周期。
     let mut last_sensor_poll = Instant::now() - SAMPLE_INTERVAL;
     let mut smart_user_disabled = false;
+    // 当前连接已上传的灯效签名（None = 本次连接还没传过）。
+    let mut last_light_sig: Option<u32> = None;
+    // 连上后需要在收到第一帧状态时恢复静态灯效。
+    let mut light_restore_pending = false;
+    // 超频专用灯效是否已下发（超频挡强制灯效）。
+    let mut turbo_light = false;
 
     loop {
         if shared.is_shutting_down() {
@@ -97,6 +106,7 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                     smart.reset();
                     smart_light_mode = 0;
                     smart_light_initialized = false;
+                    turbo_light = false;
                     if on && !sensors.available() {
                         shared.set_error("智能控制不可用：未检测到温度传感器（ACPI 热区 / NVML）");
                     } else if on {
@@ -108,9 +118,38 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                             rgb_on_before_smart = shared.lock().rgb_on;
                             enter_smart(t, &shared, &last_status);
                         } else {
-                            exit_smart(t, &shared, &mut last_status, rgb_on_before_smart);
+                            exit_smart(
+                                t,
+                                &shared,
+                                &mut last_status,
+                                rgb_on_before_smart,
+                                &cfg,
+                                &mut last_light_sig,
+                            );
                         }
                     }
+                }
+                Request::SetLight(settings) => {
+                    if turbo_light {
+                        shared.set_error("超频挡使用超频专用灯效，切换到其他挡位后可调灯光");
+                        continue;
+                    }
+                    if let Ok(mut c) = cfg.lock() {
+                        c.light = settings;
+                        c.save();
+                    }
+                    shared.lock().light = settings;
+                    if shared.lock().smart_enabled {
+                        shared.set_error("智能转速开启时，灯光由固件温控灯效接管");
+                        continue;
+                    }
+                    if let Some(t) = transport.as_mut() {
+                        match upload_light(t, &shared, settings, &mut last_light_sig, true) {
+                            Ok(()) => shared.clear_error(),
+                            Err(e) => shared.set_error(format!("灯光设置失败: {e}")),
+                        }
+                    }
+                    continue;
                 }
                 req => {
                     // 手动调挡位/转速会退出智能控制，避免两个控制源打架。
@@ -131,10 +170,32 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                         continue;
                     }
                     let t = transport.as_mut().unwrap();
-                    match execute(t, req) {
+                    let req = clamp_request(&shared, req);
+                    let power = shared.lock().power_mode;
+                    match execute(t, req, power) {
                         Ok(()) => {
                             shared.clear_error();
                             last_keepalive = Instant::now();
+                            let leaving_turbo = match req {
+                                Request::SetGear(g) => g != Gear::Extreme,
+                                Request::SetRealtimeRpm(_) => true,
+                                _ => false,
+                            };
+                            if leaving_turbo && turbo_light {
+                                let _ = t.write_frame(&protocol::cmd_set_smart_light(0));
+                                turbo_light = false;
+                                let light = cfg.lock().map(|c| c.light).unwrap_or_default();
+                                let _ = upload_light(t, &shared, light, &mut last_light_sig, true);
+                            }
+                            if let Request::SetGear(Gear::Extreme) = req {
+                                if !turbo_light {
+                                    let _ = t.write_frame(&protocol::cmd_set_smart_light(
+                                        TURBO_LIGHT_MODE,
+                                    ));
+                                    let _ = t.write_frame(&protocol::cmd_set_rgb_enable(true));
+                                    turbo_light = true;
+                                }
+                            }
                             if let Request::SetGear(_) | Request::SetRealtimeRpm(_) = req {
                                 if let Some(s) = last_status.as_mut() {
                                     match req {
@@ -194,6 +255,9 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                     smart.reset();
                     smart_light_mode = 0;
                     smart_light_initialized = false;
+                    last_light_sig = None;
+                    light_restore_pending = true;
+                    turbo_light = false;
                     last_keepalive = Instant::now();
                     transport = Some(t);
                 }
@@ -217,6 +281,32 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                         if let Ok(cfg) = cfg.lock() {
                             if let Some(mode) = cfg.last_mode {
                                 let _ = apply_last_mode_now(t, mode, &shared, &mut last_status);
+                                if matches!(mode, LastMode::Gear(Gear::Extreme)) {
+                                    let _ = t.write_frame(&protocol::cmd_set_smart_light(
+                                        TURBO_LIGHT_MODE,
+                                    ));
+                                    turbo_light = true;
+                                }
+                            }
+                        }
+                    }
+                    if light_restore_pending && last_status.is_some() {
+                        light_restore_pending = false;
+                        let (smart_on, gear) = {
+                            let st = shared.lock();
+                            (st.smart_enabled, st.gear)
+                        };
+                        if !smart_on {
+                            if gear == Some(Gear::Extreme) {
+                                // 设备当前就在超频挡：恢复超频专用灯效（不覆盖）。
+                                let _ = t.write_frame(&protocol::cmd_set_smart_light(
+                                    TURBO_LIGHT_MODE,
+                                ));
+                                turbo_light = true;
+                            } else {
+                                let light = cfg.lock().map(|c| c.light).unwrap_or_default();
+                                let _ =
+                                    upload_light(t, &shared, light, &mut last_light_sig, true);
                             }
                         }
                     }
@@ -320,11 +410,17 @@ fn exit_smart(
     shared: &Arc<Shared>,
     last_status: &mut Option<protocol::Status>,
     rgb_on_before_smart: bool,
+    cfg: &Arc<Mutex<AppConfig>>,
+    last_light_sig: &mut Option<u32>,
 ) {
     let _ = t.write_frame(&protocol::cmd_exit_realtime());
     thread::sleep(MODE_SWITCH_DELAY);
     let _ = t.write_frame(&protocol::cmd_set_smart_light(0));
-    let _ = t.write_frame(&protocol::cmd_set_rgb_enable(rgb_on_before_smart));
+    // 退出智能后恢复用户的自定义灯效（官方 BS1 退出智能时会重传帧）。
+    let light = cfg.lock().map(|c| c.light).unwrap_or_default();
+    if upload_light(t, shared, light, last_light_sig, true).is_err() {
+        let _ = t.write_frame(&protocol::cmd_set_rgb_enable(rgb_on_before_smart));
+    }
     if let Some(s) = last_status.as_mut() {
         s.mode &= !0x01;
     }
@@ -353,7 +449,13 @@ fn apply_smart_tick(
         }
         return;
     };
-    let smart_cfg = build_smart_config(cfg);
+    let mut smart_cfg = build_smart_config(cfg);
+    // 官方：5V 供电上限 2700，9V/20V 上限 3000；曲线/目标都按当前供电截断。
+    // 官方智能曲线在 BS1 上封顶 2700 RPM（3000 仅用于固定「超频」挡）。
+    smart_cfg.max_rpm = smart_cfg
+        .max_rpm
+        .min(crate::smart::DEFAULT_MAX_RPM)
+        .max(smart_cfg.min_rpm);
 
     // 1) 实时模式以设备 0xEF 上报为准（官方 FanSpeedPrepareService.CheckAndStart）。
     let realtime = last_status.map(|s| s.realtime()).unwrap_or(false);
@@ -442,14 +544,19 @@ fn remember_request(cfg: &Arc<Mutex<AppConfig>>, req: Request) {
         Request::SetGear(g) => cfg.last_mode = Some(LastMode::Gear(g)),
         Request::SetRealtimeRpm(rpm) => cfg.last_mode = Some(LastMode::Realtime(rpm)),
         Request::SetPowerOnStart(on) => cfg.power_on_start = on,
+        Request::SetLight(settings) => cfg.light = settings,
         _ => {}
     }
     cfg.save();
 }
 
-fn execute(t: &mut Box<dyn Transport>, req: Request) -> Result<(), String> {
+fn execute(
+    t: &mut Box<dyn Transport>,
+    req: Request,
+    power: protocol::PowerMode,
+) -> Result<(), String> {
     match req {
-        Request::SetGear(gear) => t.write_frame(&protocol::cmd_set_fixed_gear(gear)),
+        Request::SetGear(gear) => set_fixed_gear(t, gear, power),
         Request::SetRealtimeRpm(rpm) => {
             // 0x23 进入实时模式，固件需要约 50ms 消化，随后 0x21 才生效。
             t.write_frame(&protocol::cmd_enter_realtime())?;
@@ -457,9 +564,104 @@ fn execute(t: &mut Box<dyn Transport>, req: Request) -> Result<(), String> {
             t.write_frame(&protocol::cmd_set_realtime_rpm(rpm))
         }
         Request::SetRgb(on) => t.write_frame(&protocol::cmd_set_rgb_enable(on)),
+        // SetLight 在主循环里处理（需要上传整帧 + 去重）。
+        Request::SetLight(_) => Ok(()),
         Request::SetPowerOnStart(on) => t.write_frame(&protocol::cmd_set_power_on_start(on)),
         // SetSmart 在主循环里处理，不走设备写入。
         Request::SetSmart(_) | Request::Reconnect | Request::Shutdown => Ok(()),
+    }
+}
+
+/// 固定挡位的 RPM 槽位值（官方 BS1：静音 1300 / 标准 2100 / 强劲 2800 / 超频 = 当前供电上限 3000）。
+///
+/// 超频挡需要 9V/20V 快充；设备槽位 4 默认可能是 2700，官方选超频会写 3000，
+/// 所以选超频时先用 0x26 把第 4 槽改成当前供电上限，再 0x08 04 选中它。
+fn gear_slot_rpm(gear: Gear, power: protocol::PowerMode) -> u16 {
+    match gear {
+        Gear::Quiet => 1300,
+        Gear::Standard => 2100,
+        Gear::Performance => 2800,
+        Gear::Extreme => power.max_rpm(),
+    }
+}
+
+fn set_fixed_gear(
+    t: &mut Box<dyn Transport>,
+    gear: Gear,
+    power: protocol::PowerMode,
+) -> Result<(), String> {
+    if gear == Gear::Extreme {
+        if !power.turbo_allowed() {
+            return Err("超频挡需要 9V/20V 快充供电（官方要求 18W 以上充电器）".to_string());
+        }
+        // 0x26：(挡位索引 3, RPM) —— 写入第 4 槽并选中它。
+        let rpm = gear_slot_rpm(gear, power);
+        t.write_frame(&protocol::cmd_set_gear_rpm(3, rpm))?;
+        thread::sleep(MODE_SWITCH_DELAY);
+        // 再显式选中第 4 挡，保证 0xEF 上报挡位一致。
+        return t.write_frame(&protocol::cmd_set_fixed_gear(gear));
+    }
+    t.write_frame(&protocol::cmd_set_fixed_gear(gear))
+}
+
+/// 把手动实时转速钳制到当前供电允许的范围（官方 BS1：5V 上限 2700，9V/20V 上限 3000）。
+fn clamp_rpm(power: &protocol::PowerMode, rpm: u16) -> u16 {
+    let max = power.max_rpm();
+    rpm.clamp(smart::DEFAULT_MIN_RPM, max)
+}
+
+/// 上传自定义灯效：0x41 → 0x47×31 → 0x43，然后按模式开/关灯。
+///
+/// - `force=false` 时按设置签名去重（固件每次提交都会擦写 flash，避免重复上传）；
+/// - 模式为「关闭」时只发 0x46 00，不上传帧。
+fn upload_light(
+    t: &mut Box<dyn Transport>,
+    shared: &Arc<Shared>,
+    settings: LightSettings,
+    last_sig: &mut Option<u32>,
+    force: bool,
+) -> Result<(), String> {
+    let sig = settings.signature();
+    if !force && *last_sig == Some(sig) {
+        return Ok(());
+    }
+    if settings.mode == RgbMode::Stop {
+        t.write_frame(&protocol::cmd_set_rgb_enable(false))?;
+        {
+            let mut st = shared.lock();
+            st.rgb_on = false;
+            st.light = settings;
+        }
+        *last_sig = Some(sig);
+        return Ok(());
+    }
+    let frames = rgb::upload_frames(&settings);
+    let total = frames.len();
+    for (index, frame) in frames.iter().enumerate() {
+        t.write_frame(frame)?;
+        // BLE 写无响应，连续 30 多帧太快容易丢块，隔几帧给固件喘口气。
+        if index % 6 == 5 && index + 1 < total {
+            thread::sleep(Duration::from_millis(6));
+        }
+    }
+    t.write_frame(&protocol::cmd_set_rgb_enable(true))?;
+    {
+        let mut st = shared.lock();
+        st.rgb_on = true;
+        st.light = settings;
+    }
+    *last_sig = Some(sig);
+    Ok(())
+}
+
+/// 命令下发前的统一钳制。
+fn clamp_request(shared: &Arc<Shared>, req: Request) -> Request {
+    match req {
+        Request::SetRealtimeRpm(rpm) => {
+            let power = shared.lock().power_mode;
+            Request::SetRealtimeRpm(clamp_rpm(&power, rpm))
+        }
+        other => other,
     }
 }
 
@@ -469,9 +671,11 @@ fn apply_last_mode_now(
     shared: &Arc<Shared>,
     last_status: &mut Option<protocol::Status>,
 ) -> Result<(), String> {
+    let power = shared.lock().power_mode;
     let result = match mode {
-        LastMode::Gear(g) => t.write_frame(&protocol::cmd_set_fixed_gear(g)),
+        LastMode::Gear(g) => set_fixed_gear(t, g, power),
         LastMode::Realtime(rpm) => {
+            let rpm = clamp_rpm(&shared.lock().power_mode, rpm);
             t.write_frame(&protocol::cmd_enter_realtime())?;
             thread::sleep(MODE_SWITCH_DELAY);
             let r = t.write_frame(&protocol::cmd_set_realtime_rpm(rpm));
@@ -501,6 +705,7 @@ fn handle_frame(
         protocol::CMD_STATUS_NOTIFY => {
             if let Some(status) = protocol::Status::parse(&frame.payload) {
                 *last_status = Some(status);
+                st.power_mode = status.power_mode();
                 st.realtime = status.realtime();
                 st.current_rpm = status.current_rpm;
                 st.target_rpm = status.target_rpm;

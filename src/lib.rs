@@ -9,6 +9,8 @@ pub mod config;
 pub mod device;
 pub mod hid;
 pub mod protocol;
+pub mod rgb;
+pub mod rpm_test;
 pub mod sensors;
 pub mod smart;
 pub mod state;

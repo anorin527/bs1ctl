@@ -177,7 +177,60 @@ pub struct Status {
     pub target_rpm: u16,
 }
 
+/// 供电模式（官方 FastChargeMode：0xEF 状态帧 gear_byte 的 bit5~6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerMode {
+    /// 尚未收到状态帧（供电未知）。
+    Unknown,
+    /// 5V 供电（无快充）。
+    V5,
+    /// 9V 快充（QC）。
+    V9,
+    /// 20V 快充（PD）。
+    V20,
+}
+
+impl PowerMode {
+    pub fn from_gear_byte(gear_byte: u8) -> PowerMode {
+        // 官方 GetFastChargeModePulse: Bytes.GetBitValue(msg[4], 5, 2)
+        // 0=UNDEFINED 1=NONE(5V) 2=QC(9V) 3=PD(20V)
+        match (gear_byte >> 5) & 0x03 {
+            1 => PowerMode::V5,
+            2 => PowerMode::V9,
+            3 => PowerMode::V20,
+            _ => PowerMode::Unknown,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            PowerMode::Unknown => "供电未知",
+            PowerMode::V5 => "5V 供电",
+            PowerMode::V9 => "9V 快充",
+            PowerMode::V20 => "20V 快充",
+        }
+    }
+
+    /// 当前供电下的最高转速（官方 JSON：BS1 5V=2700，9V/20V=3000）。
+    pub fn max_rpm(self) -> u16 {
+        match self {
+            PowerMode::V5 => 2700,
+            _ => 3000,
+        }
+    }
+
+    /// 超频挡是否可用（官方 AllowOverclocking = FastChargeMode != NONE）。
+    pub fn turbo_allowed(self) -> bool {
+        matches!(self, PowerMode::V9 | PowerMode::V20)
+    }
+}
+
 impl Status {
+    /// 供电模式（0xEF 状态字节 bit5~6）。
+    pub fn power_mode(&self) -> PowerMode {
+        PowerMode::from_gear_byte(self.gear_byte)
+    }
+
     pub fn parse(payload: &[u8]) -> Option<Status> {
         if payload.len() < 7 {
             return None;
@@ -296,6 +349,24 @@ pub fn cmd_set_power_on_start(enabled: bool) -> Vec<u8> {
 ///
 /// 官方 BS1 进入智能转速后会强制 0x46 开灯，并按温度档位只发这一个字节，
 /// 颜色/动画/速率/亮度全部由固件决定（`analysis\out\smart-mode-research.md`）。
+/// 0x41 RGB 上传准备（无 payload）。
+pub fn cmd_rgb_prepare() -> Vec<u8> {
+    build_frame(CMD_RGB_UPLOAD_INIT, &[])
+}
+
+/// 0x47 RGB 数据块：payload = [order] + 10 字节数据。
+pub fn cmd_rgb_transport_order(order: u8, chunk: &[u8; 10]) -> Vec<u8> {
+    let mut payload = [0u8; 11];
+    payload[0] = order;
+    payload[1..].copy_from_slice(chunk);
+    build_frame(CMD_RGB_FRAME_WRITE, &payload)
+}
+
+/// 0x43 RGB 提交（无 payload）。
+pub fn cmd_rgb_commit() -> Vec<u8> {
+    build_frame(CMD_RGB_COMMIT, &[])
+}
+
 pub fn cmd_set_smart_light(mode: u8) -> Vec<u8> {
     build_frame(CMD_RGB_DYNAMIC_PARAM, &[mode.min(5)])
 }
@@ -346,6 +417,22 @@ mod tests {
         let f = cmd_set_realtime_rpm(1300);
         assert_eq!(&f[..6], &[0x5A, 0xA5, 0x21, 0x04, 0x14, 0x05]);
         assert_eq!(f[6], checksum(0x21, &[0x14, 0x05]));
+    }
+
+    #[test]
+    fn power_mode_bits() {
+        // 0x68 = 0b0110_1000 → bit5~6 = 11 → PD 20V
+        assert_eq!(PowerMode::from_gear_byte(0x68), PowerMode::V20);
+        // 0x48 = 0b0100_1000 → bit5~6 = 10 → QC 9V
+        assert_eq!(PowerMode::from_gear_byte(0x48), PowerMode::V9);
+        // 0x28 = 0b0010_1000 → bit5~6 = 01 → 5V
+        assert_eq!(PowerMode::from_gear_byte(0x28), PowerMode::V5);
+        // 0x08 → 00 → 未知
+        assert_eq!(PowerMode::from_gear_byte(0x08), PowerMode::Unknown);
+        assert_eq!(PowerMode::V5.max_rpm(), 2700);
+        assert_eq!(PowerMode::V9.max_rpm(), 3000);
+        assert!(!PowerMode::V5.turbo_allowed());
+        assert!(PowerMode::V20.turbo_allowed());
     }
 
     #[test]

@@ -113,8 +113,6 @@ pub struct Fonts {
     pub tiny: HFONT,
     pub small: HFONT,
     pub normal: HFONT,
-    pub medium: HFONT,
-    pub big: HFONT,
     pub huge: HFONT,
 }
 
@@ -123,17 +121,13 @@ impl Fonts {
         Fonts {
             tiny: make_font(12.0 * scale, 400),
             small: make_font(14.0 * scale, 400),
-            normal: make_font(15.0 * scale, 400),
-            medium: make_font(17.0 * scale, 600),
-            big: make_font(22.0 * scale, 600),
+            normal: make_font(17.0 * scale, 500),
             huge: make_font(36.0 * scale, 700),
         }
     }
 
     pub unsafe fn delete(&self) {
-        for f in [
-            self.tiny, self.small, self.normal, self.medium, self.big, self.huge,
-        ] {
+        for f in [self.tiny, self.small, self.normal, self.huge] {
             delete_font(f);
         }
     }

@@ -6,11 +6,11 @@
 //! - 所有界面元素都按 DPI 缩放后的逻辑像素布局，文本先量宽再截断（省略号）。
 
 pub mod curve;
+pub mod light;
 pub mod painter;
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -24,14 +24,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
     NIF_INFO, NIIF_INFO, NIM_MODIFY,
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
+    NOTIFYICONDATAW,
     NOTIFY_ICON_DATA_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ICON_BIG, ICON_SMALL, SW_MINIMIZE, SendMessageW, WM_SETICON,
+    ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON,
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics,
     LoadCursorW, LoadIconW, MSG, MF_STRING, PostMessageW, PostQuitMessage,
@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_HAND, IDI_APPLICATION, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
     SW_SHOW, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION,
     WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
@@ -69,18 +69,16 @@ const CMD_SHOW: usize = 9001;
 const CMD_EXIT: usize = 9002;
 
 const GEARS: [Gear; 4] = [Gear::Quiet, Gear::Standard, Gear::Performance, Gear::Extreme];
-const UI_MIN_RPM: i32 = 500;
-const UI_MAX_RPM: i32 = 4000;
 
 // 控件 id（用于 hover / press 状态）
 const ID_GEAR0: u32 = 1;
-const ID_SLIDER: u32 = 10;
 const ID_SMART: u32 = 11;
 const ID_RGB: u32 = 12;
 const ID_POWER: u32 = 13;
 const ID_AUTOSTART: u32 = 14;
 const ID_EDIT_CURVE: u32 = 15;
 const ID_RECONNECT: u32 = 16;
+const ID_LIGHT: u32 = 18;
 const ID_EXIT: u32 = 17;
 
 thread_local! {
@@ -204,12 +202,12 @@ impl View {
 enum Hit {
     None,
     Gear(usize),
-    Slider,
     Smart,
     Rgb,
     Power,
     Autostart,
     EditCurve,
+    LightSettings,
     Reconnect,
     Exit,
 }
@@ -224,8 +222,10 @@ struct Layout {
     status_value: RECT,
     firmware: RECT,
     device: RECT,
-    device_mac: RECT,
+    /// 设备行右侧的供电模式文字。
     rpm: RECT,
+    /// 信息卡右侧的纵向转速刻度表。
+    gauge: RECT,
     rpm_unit: (i32, i32),
     mode: RECT,
     target: RECT,
@@ -237,10 +237,6 @@ struct Layout {
     // 控制区
     gear_title: RECT,
     gear_btns: [RECT; 4],
-    slider_title: RECT,
-    slider_value: RECT,
-    track: RECT,
-    thumb_r: i32,
     smart_label: RECT,
     smart_pill: RECT,
     sw_label: [RECT; 3],
@@ -249,6 +245,7 @@ struct Layout {
     edit_btn: RECT,
     // 底部
     reconnect: RECT,
+    light_btn: RECT,
     exit: RECT,
 }
 
@@ -263,8 +260,8 @@ impl Layout {
             *y += h + 8.0;
             r
         };
-        let info = card(210.0, &mut y);
-        let ctrl = card(198.0, &mut y);
+        let info = card(218.0, &mut y);
+        let ctrl = card(150.0, &mut y);
         let bottom_y = y;
         let client_h = spx(bottom_y + 44.0, scale);
         let cx = |v: f32| pad + v; // 卡片内左边距 12
@@ -273,19 +270,19 @@ impl Layout {
         // 统一 12px 行距 + 14px 上下留白；左侧内容除状态圆点外全部从 x=24 起。
         let iy = info.top as f32 / scale;
         let dot = (spx(cx(16.0), scale), spx(iy + 25.0, scale));
-        let status_value = srect(cx(30.0), iy + 14.0, 260.0, 20.0, scale);
+        let status_value = srect(cx(30.0), iy + 14.0, 260.0, 22.0, scale);
         let firmware = srect(cx(290.0), iy + 15.0, 114.0, 20.0, scale);
-        let device = srect(cx(12.0), iy + 46.0, 392.0, 18.0, scale);
-        let device_mac = srect(cx(254.0), iy + 46.0, 150.0, 18.0, scale);
-        let rpm = srect(cx(12.0), iy + 76.0, 240.0, 56.0, scale);
-        let rpm_unit = (spx(cx(12.0), scale), spx(iy + 93.0, scale));
-        let target = srect(cx(254.0), iy + 92.0, 150.0, 26.0, scale);
-        let cpu_label = srect(cx(12.0), iy + 143.0, 34.0, 16.0, scale);
-        let cpu_value = srect(cx(48.0), iy + 139.0, 140.0, 24.0, scale);
-        let gpu_label = srect(cx(208.0), iy + 143.0, 34.0, 16.0, scale);
-        let gpu_value = srect(cx(244.0), iy + 139.0, 140.0, 24.0, scale);
-        let mode = srect(cx(12.0), iy + 176.0, 392.0, 20.0, scale);
-        let error = srect(cx(12.0), iy + 176.0, 392.0, 20.0, scale);
+        let device = srect(cx(12.0), iy + 44.0, 250.0, 24.0, scale);
+        let rpm = srect(cx(12.0), iy + 74.0, 220.0, 58.0, scale);
+        let rpm_unit = (spx(cx(12.0), scale), spx(iy + 91.0, scale));
+        let target = srect(cx(258.0), iy + 158.0, 160.0, 20.0, scale);
+        let gauge = srect(cx(266.0), iy + 40.0, 144.0, 128.0, scale);
+        let cpu_label = srect(cx(12.0), iy + 142.0, 34.0, 16.0, scale);
+        let cpu_value = srect(cx(48.0), iy + 138.0, 100.0, 24.0, scale);
+        let gpu_label = srect(cx(134.0), iy + 142.0, 34.0, 16.0, scale);
+        let gpu_value = srect(cx(168.0), iy + 138.0, 100.0, 24.0, scale);
+        let mode = srect(cx(12.0), iy + 172.0, 392.0, 24.0, scale);
+        let error = srect(cx(12.0), iy + 172.0, 392.0, 24.0, scale);
 
         // ---- 控制区：挡位 / 转速滑杆 / 智能开关 / 系统开关 ----
         let cy = ctrl.top as f32 / scale;
@@ -299,14 +296,9 @@ impl Layout {
             slot.left += spx((btn_w + btn_gap) * i as f32, scale);
             slot.right += spx((btn_w + btn_gap) * i as f32, scale);
         }
-        let slider_title = srect(cx(12.0), cy + 80.0, 240.0, 20.0, scale);
-        let slider_value = srect(cx(232.0), cy + 78.0, 172.0, 24.0, scale);
-        // 滑杆与文字内容左右对齐：24 → 416
-        let track = srect(cx(12.0), cy + 106.0, inner - 24.0, 10.0, scale);
-        let thumb_r = spx(9.0, scale);
-        let smart_label = srect(cx(12.0), cy + 128.0, 100.0, 24.0, scale);
-        let smart_pill = srect(cx(84.0), cy + 130.0, 44.0, 22.0, scale);
-        let edit_btn = srect(pad + inner - 12.0 - 104.0, cy + 128.0, 104.0, 26.0, scale);
+        let smart_label = srect(cx(12.0), cy + 84.0, 100.0, 24.0, scale);
+        let smart_pill = srect(cx(84.0), cy + 86.0, 44.0, 22.0, scale);
+        let edit_btn = srect(pad + inner - 12.0 - 104.0, cy + 84.0, 104.0, 26.0, scale);
         // 三个系统开关：组宽 = 文字宽 + 8 + 胶囊 42，剩余空间三等分成组间距，
         // 这样三组整体铺满 24..416，组间距一致。
         let sw_label_x = [12.0f32, 141.0, 298.0];
@@ -314,12 +306,13 @@ impl Layout {
         let mut sw_label = [RECT::default(); 3];
         let mut sw_pill = [RECT::default(); 3];
         for i in 0..3 {
-            sw_label[i] = srect(cx(sw_label_x[i]), cy + 162.0, 80.0, 22.0, scale);
-            sw_pill[i] = srect(cx(sw_pill_x[i]), cy + 162.0, 42.0, 22.0, scale);
+            sw_label[i] = srect(cx(sw_label_x[i]), cy + 118.0, 80.0, 22.0, scale);
+            sw_pill[i] = srect(cx(sw_pill_x[i]), cy + 118.0, 42.0, 22.0, scale);
         }
 
         // ---- 底部 ----
-        let reconnect = srect(pad + 12.0, bottom_y, 150.0, 32.0, scale);
+        let reconnect = srect(pad + 12.0, bottom_y, 130.0, 32.0, scale);
+        let light_btn = srect(pad + 12.0 + 130.0 + 12.0, bottom_y, 104.0, 32.0, scale);
         let exit = srect(pad + inner - 12.0 - 110.0, bottom_y, 110.0, 32.0, scale);
 
         Layout {
@@ -331,8 +324,8 @@ impl Layout {
             status_value,
             firmware,
             device,
-            device_mac,
             rpm,
+            gauge,
             rpm_unit,
             mode,
             target,
@@ -343,16 +336,13 @@ impl Layout {
             gpu_value,
             gear_title,
             gear_btns,
-            slider_title,
-            slider_value,
-            track,
-            thumb_r,
             smart_label,
             smart_pill,
             sw_label,
             sw_pill,
             edit_btn,
             reconnect,
+            light_btn,
             exit,
         }
     }
@@ -378,19 +368,14 @@ impl Layout {
         if contains(&self.edit_btn, x, y) {
             return Hit::EditCurve;
         }
+        if contains(&self.light_btn, x, y) {
+            return Hit::LightSettings;
+        }
         if contains(&self.reconnect, x, y) {
             return Hit::Reconnect;
         }
         if contains(&self.exit, x, y) {
             return Hit::Exit;
-        }
-        if contains(&self.track, x, y)
-            || (x >= self.track.left - self.thumb_r
-                && x <= self.track.right + self.thumb_r
-                && y >= self.track.top - self.thumb_r
-                && y <= self.track.bottom + self.thumb_r)
-        {
-            return Hit::Slider;
         }
         Hit::None
     }
@@ -399,12 +384,12 @@ impl Layout {
         match hit {
             Hit::None => 0,
             Hit::Gear(i) => ID_GEAR0 + i as u32,
-            Hit::Slider => ID_SLIDER,
-            Hit::Smart => ID_SMART,
+                Hit::Smart => ID_SMART,
             Hit::Rgb => ID_RGB,
             Hit::Power => ID_POWER,
             Hit::Autostart => ID_AUTOSTART,
             Hit::EditCurve => ID_EDIT_CURVE,
+            Hit::LightSettings => ID_LIGHT,
             Hit::Reconnect => ID_RECONNECT,
             Hit::Exit => ID_EXIT,
         }
@@ -430,14 +415,12 @@ pub(crate) struct App {
     lay: Layout,
     hover: u32,
     pressed: u32,
-    dragging: bool,
-    slider_value: i32,
-    last_slider_send: Option<Instant>,
     view: View,
     visible: bool,
     exit_requested: bool,
     tray_created_msg: u32,
     pub(crate) curve: curve::CurveState,
+    pub(crate) light: light::LightState,
 }
 
 impl App {
@@ -470,22 +453,13 @@ impl App {
         self.send(Request::SetSmart(smart_enabled));
     }
 
-    fn current_slider_value(&self) -> i32 {
-        if self.dragging {
-            return self.slider_value;
-        }
-        let state = self.shared.lock();
-        if state.target_rpm > 0 {
-            (state.target_rpm as i32).clamp(UI_MIN_RPM, UI_MAX_RPM)
-        } else {
-            self.slider_value.clamp(UI_MIN_RPM, UI_MAX_RPM)
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
+
+
 
 pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
     unsafe {
@@ -518,14 +492,12 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
             lay: Layout::new(scale),
             hover: 0,
             pressed: 0,
-            dragging: false,
-            slider_value: 1800,
-            last_slider_send: None,
             view: View::default(),
             visible: !start_hidden,
             exit_requested: false,
             tray_created_msg: RegisterWindowMessageW(pcw(&wide("TaskbarCreated"))),
             curve: curve::CurveState::new(),
+            light: light::LightState::new(),
         });
         CTX.with(|c| c.set(&mut *app as *mut App));
 
@@ -628,7 +600,7 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
             std::mem::size_of::<i32>() as u32,
         );
 
-        app.tray_retries = 8;
+        app.tray_retries = 40;
         app.add_tray();
         let _ = SetTimer(Some(hwnd), TIMER_ID, 300, None);
 
@@ -715,18 +687,33 @@ impl App {
         if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
             self.tray_added = true;
             self.tray_retries = 0;
+            // 设置 NOTIFYICON_VERSION_4（部分系统需要，否则回调消息参数格式不同）。
+            let mut version = data;
+            version.Anonymous.uVersion = 4;
+            version.uFlags = NOTIFY_ICON_DATA_FLAGS(0);
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &version);
             debug_log("tray: NIM_ADD 成功");
         } else {
             self.tray_retries = self.tray_retries.saturating_sub(1);
             let err = windows::Win32::Foundation::GetLastError();
-            debug_log(&format!(
+            let line = format!(
                 "tray: NIM_ADD 失败 err={} cbSize={} struct={} hwnd={:?} icon={:?}",
                 err.0,
                 data.cbSize,
                 std::mem::size_of::<NOTIFYICONDATAW>(),
                 self.hwnd.0,
                 self.hicon.0
-            ));
+            );
+            debug_log(&line);
+            // 无条件落盘，便于用户在真机反馈托盘问题时提供日志。
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::env::temp_dir().join("bs1ctl-tray.log"))
+            {
+                use std::io::Write;
+                let _ = writeln!(file, "{line}");
+            }
         }
     }
 
@@ -765,8 +752,7 @@ impl App {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let show_label = if self.visible { "隐藏主窗口" } else { "显示主窗口" };
-        let text = wide(show_label);
+        let text = wide("打开界面");
         let _ = AppendMenuW(
             menu,
             MF_STRING,
@@ -848,8 +834,8 @@ impl App {
         FillRect(hdc, &full, self.bg_brush);
 
         let smart_on = state.smart_enabled && state.smart_available;
-        let slider_enabled = state.realtime && !smart_on;
-        let slider_value = self.current_slider_value().clamp(UI_MIN_RPM, UI_MAX_RPM);
+        let power_max = state.power_max_rpm() as i32;
+        let turbo_allowed = state.turbo_allowed();
         if let Some(p) = Painter::new(hdc) {
             for card in [lay.info, lay.ctrl] {
                 p.fill_round(card, 10.0 * scale, C_CARD);
@@ -864,11 +850,12 @@ impl App {
             };
             p.fill_circle(lay.dot.0, lay.dot.1, 4.0 * scale, dot_color);
 
-            // 挡位按钮
+            // 挡位按钮（非 9V/20V 供电时「超频」不可用）
             for (i, r) in lay.gear_btns.iter().enumerate() {
                 let gear = GEARS[i];
-                let selected = state.gear == Some(gear) && !smart_on;
-                let hovered = self.hover == ID_GEAR0 + i as u32;
+                let disabled = gear == Gear::Extreme && !turbo_allowed;
+                let selected = state.gear == Some(gear) && !smart_on && !disabled;
+                let hovered = self.hover == ID_GEAR0 + i as u32 && !disabled;
                 p.fill_round(
                     *r,
                     6.0 * scale,
@@ -876,10 +863,92 @@ impl App {
                         C_ACCENT
                     } else if hovered {
                         C_BTN_HOVER
+                    } else if disabled {
+                        C_GRID
                     } else {
                         C_BTN
                     },
                 );
+            }
+
+            // 右侧转速速度表：270° 弧形刻度 + 指针（赛车风格）
+            {
+                let max = power_max.max(1) as f32;
+                let g = lay.gauge;
+                let cx0 = (g.left + g.right) / 2;
+                let cy0 = g.top + spx(66.0, scale);
+                let r_arc = spx(56.0, scale) as f32;
+                let start = 135.0f32.to_radians();
+                let sweep = 270.0f32.to_radians();
+                let angle = |v: f32| start + (v / max).clamp(0.0, 1.0) * sweep;
+                let point = |a: f32, r: f32| -> (i32, i32) {
+                    let (s, c) = (a.sin(), a.cos());
+                    (
+                        cx0 + (r * c).round() as i32,
+                        cy0 + (r * s).round() as i32,
+                    )
+                };
+                // 背景弧
+                let mut arc: Vec<(i32, i32)> = Vec::with_capacity(64);
+                for i in 0..=56 {
+                    let a = start + sweep * (i as f32 / 56.0);
+                    arc.push(point(a, r_arc));
+                }
+                p.polyline(&arc, spx(7.0, scale) as f32, C_TRACK);
+                // 高转红区（后 20%）
+                let mut red: Vec<(i32, i32)> = Vec::with_capacity(16);
+                for i in 0..=12 {
+                    let t = 0.8 + 0.2 * (i as f32 / 12.0);
+                    red.push(point(angle(max * t), r_arc));
+                }
+                p.polyline(&red, spx(7.0, scale) as f32, 0xAAFF6B6B);
+                // 当前转速进度弧
+                let cur = state.current_rpm.min(power_max as u16) as f32;
+                if cur > 1.0 {
+                    let upto = (cur / max).clamp(0.0, 1.0);
+                    let steps = 40;
+                    let mut prog: Vec<(i32, i32)> = Vec::with_capacity(steps + 1);
+                    for i in 0..=steps {
+                        let t = upto * (i as f32 / steps as f32);
+                        prog.push(point(angle(max * t), r_arc));
+                    }
+                    p.polyline(&prog, spx(7.0, scale) as f32, C_ACCENT);
+                }
+                // 刻度：每 500 一格（长），每 250 一格（短）
+                let mut v = 0.0f32;
+                while v <= max + 0.5 {
+                    let a = angle(v);
+                    let major = (v / 500.0 - (v / 500.0).round()).abs() < 0.01;
+                    let r1 = r_arc - spx(5.0, scale) as f32;
+                    let r2 = r1 - if major { spx(7.0, scale) as f32 } else { spx(4.0, scale) as f32 };
+                    let (mut x1, mut y1) = point(a, r1);
+                    let (mut x2, mut y2) = point(a, r2);
+                    if v == 0.0 {
+                        let (ta, tb) = (x1, y1);
+                        (x1, y1) = (x2, y2);
+                        (x2, y2) = (ta, tb);
+                    }
+                    p.line(
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        1.4 * scale,
+                        if major { C_TEXT2 } else { C_TEXT3 },
+                    );
+                    v += 250.0;
+                }
+                // 指针指向目标转速（没有目标时退回当前转速）
+                let needle_rpm = if state.target_rpm > 0 {
+                    state.target_rpm.min(power_max as u16) as f32
+                } else {
+                    cur
+                };
+                let a_needle = angle(needle_rpm);
+                let (nx, ny) = point(a_needle, r_arc - spx(13.0, scale) as f32);
+                p.line(cx0, cy0, nx, ny, 2.6 * scale, 0xFFFFFFFF);
+                p.fill_circle(cx0, cy0, spx(5.0, scale) as f32, C_TEXT);
+                p.fill_circle(cx0, cy0, spx(2.0, scale) as f32, C_ACCENT);
             }
 
             // 智能胶囊
@@ -906,8 +975,9 @@ impl App {
                 state.power_on_start,
                 autostart::autostart_enabled(),
             ];
+            let turbo_gear = matches!(state.gear, Some(Gear::Extreme));
             for (i, r) in lay.sw_pill.iter().enumerate() {
-                let disabled = i == 0 && smart_on;
+                let disabled = i == 0 && (smart_on || turbo_gear);
                 let on = switch_on[i] && !disabled;
                 p.fill_round(
                     *r,
@@ -936,6 +1006,7 @@ impl App {
             // 底部按钮
             for (r, hover_id, primary) in [
                 (&lay.reconnect, ID_RECONNECT, false),
+                (&lay.light_btn, ID_LIGHT, false),
                 (&lay.exit, ID_EXIT, true),
             ] {
                 let hovered = self.hover == hover_id;
@@ -964,34 +1035,6 @@ impl App {
                 );
             }
 
-            // 转速滑杆
-            let track_h = (lay.track.bottom - lay.track.top) as f32;
-            p.fill_round(lay.track, track_h / 2.0, C_TRACK);
-            let ratio = (slider_value - UI_MIN_RPM) as f32 / (UI_MAX_RPM - UI_MIN_RPM) as f32;
-            let usable = (lay.track.right - lay.track.left - 2 * lay.thumb_r).max(1) as f32;
-            let cx = lay.track.left + lay.thumb_r + (ratio * usable) as i32;
-            if slider_enabled {
-                p.fill_round(
-                    rect(
-                        lay.track.left,
-                        lay.track.top,
-                        (cx - lay.track.left).max(4),
-                        lay.track.bottom - lay.track.top,
-                    ),
-                    track_h / 2.0,
-                    C_ACCENT,
-                );
-            }
-            p.fill_circle(
-                cx,
-                center_y(&lay.track),
-                lay.thumb_r as f32,
-                if slider_enabled {
-                    C_ACCENT_HOVER
-                } else {
-                    0xFF5A5A5A
-                },
-            );
         }
 
         // ---- 文本 ----
@@ -1015,13 +1058,10 @@ impl App {
             );
         }
 
-        let (device_name, device_mac) = split_device(&state.device);
+        let (device_name, _device_mac) = split_device(&state.device);
         match state.conn {
             ConnKind::Ble | ConnKind::Hid => {
-                text_out(hdc, &device_name, lay.device, f.normal, C_TEXT2, DT_LEFT);
-                if !device_mac.is_empty() {
-                    text_out(hdc, &device_mac, lay.device_mac, f.tiny, C_TEXT3, DT_RIGHT);
-                }
+                text_out(hdc, &device_name, lay.device, f.normal, C_TEXT, DT_LEFT);
             }
             ConnKind::Connecting => text_out(
                 hdc,
@@ -1065,14 +1105,16 @@ impl App {
         } else {
             "模式：—".to_string()
         };
-        text_out(
-            hdc,
-            &format!("目标 {} RPM", state.target_rpm),
-            lay.target,
-            f.medium,
-            C_TEXT2,
-            DT_RIGHT,
-        );
+        if matches!(state.conn, ConnKind::Ble | ConnKind::Hid) {
+            text_out(
+                hdc,
+                &format!("目标 {} RPM", state.target_rpm),
+                lay.target,
+                f.normal,
+                if smart_on { C_ACCENT } else { C_TEXT2 },
+                DT_CENTER,
+            );
+        }
         if !state.last_error.is_empty() && !matches!(state.conn, ConnKind::Ble | ConnKind::Hid) {
             // 未连上时用整行显示错误原因（比模式信息更有用）
             text_out(hdc, &state.last_error, lay.error, f.small, C_RED, DT_LEFT);
@@ -1085,8 +1127,8 @@ impl App {
             hdc,
             &fmt_temp(state.cpu_temp_c),
             lay.cpu_value,
-            f.medium,
-            C_TEXT,
+            f.normal,
+            temp_color(state.cpu_temp_c),
             DT_LEFT,
         );
         text_out(hdc, "GPU", lay.gpu_label, f.tiny, C_TEXT3, DT_LEFT);
@@ -1094,45 +1136,77 @@ impl App {
             hdc,
             &fmt_temp(state.gpu_temp_c),
             lay.gpu_value,
-            f.medium,
-            C_TEXT,
+            f.normal,
+            temp_color(state.gpu_temp_c),
             DT_LEFT,
         );
+
+        // 速度表刻度数字与 RPM 标注
+        {
+            let max = power_max.max(1) as f32;
+            let g = lay.gauge;
+            let cx0 = ((g.left + g.right) / 2) as f32;
+            let cy0 = g.top as f32 + spx(66.0, scale) as f32;
+            let r_arc = spx(56.0, scale) as f32;
+            let start = 135.0f32.to_radians();
+            let sweep = 270.0f32.to_radians();
+            let angle = |v: f32| start + (v / max).clamp(0.0, 1.0) * sweep;
+            let mut labels: Vec<f32> = Vec::new();
+            if max >= 1000.0 {
+                labels.push(1000.0);
+            }
+            if max >= 2000.0 {
+                labels.push(2000.0);
+            }
+            labels.push(max);
+            let r_label = r_arc - spx(19.0, scale) as f32;
+            for v in labels {
+                let a = angle(v);
+                let x = cx0 + r_label * a.cos() - spx(14.0, scale) as f32;
+                let y = cy0 + r_label * a.sin() - spx(7.0, scale) as f32;
+                text_out(
+                    hdc,
+                    &format!("{v:.0}"),
+                    rect(x as i32, y as i32, spx(28.0, scale), spx(14.0, scale)),
+                    f.tiny,
+                    C_TEXT2,
+                    DT_CENTER,
+                );
+            }
+        }
 
         text_out(hdc, "固定挡位", lay.gear_title, f.small, C_TEXT2, DT_LEFT);
         for (i, r) in lay.gear_btns.iter().enumerate() {
             let gear = GEARS[i];
-            let selected = state.gear == Some(gear) && !smart_on;
+            let disabled = gear == Gear::Extreme && !turbo_allowed;
+            let selected = state.gear == Some(gear) && !smart_on && !disabled;
             text_out(
                 hdc,
                 gear.name_zh(),
                 *r,
                 f.normal,
-                if selected { C_ACCENT_DARK } else { C_TEXT },
+                if disabled {
+                    C_TEXT3
+                } else if selected {
+                    C_ACCENT_DARK
+                } else {
+                    C_TEXT
+                },
                 DT_CENTER,
             );
         }
 
-        text_out(hdc, "手动转速", lay.slider_title, f.normal, C_TEXT, DT_LEFT);
-        text_out(
-            hdc,
-            &format!("{slider_value} RPM"),
-            lay.slider_value,
-            f.small,
-            if slider_enabled { C_TEXT } else { C_TEXT3 },
-            DT_RIGHT,
-        );
+        text_out(hdc, "智能转速", lay.smart_label, f.small, C_TEXT, DT_LEFT);
 
-        text_out(hdc, "智能转速", lay.smart_label, f.normal, C_TEXT, DT_LEFT);
-
+        let turbo_gear = matches!(self.shared.lock().gear, Some(Gear::Extreme));
         let sw_labels = ["灯光", "通电自启", "开机自启"];
         for (i, label) in sw_labels.iter().enumerate() {
-            let disabled = i == 0 && smart_on;
+            let disabled = i == 0 && (smart_on || turbo_gear);
             text_out(
                 hdc,
                 label,
                 lay.sw_label[i],
-                f.normal,
+                f.small,
                 if disabled { C_TEXT3 } else { C_TEXT },
                 DT_LEFT,
             );
@@ -1141,7 +1215,16 @@ impl App {
         text_out(hdc, "编辑转速曲线", lay.edit_btn, f.small, C_TEXT, DT_CENTER);
 
         text_out(hdc, "重新连接", lay.reconnect, f.small, C_TEXT, DT_CENTER);
+        text_out(hdc, "灯光设置", lay.light_btn, f.small, C_TEXT, DT_CENTER);
         text_out(hdc, "退出", lay.exit, f.small, C_ACCENT_DARK, DT_CENTER);
+    }
+}
+
+/// 温度显示颜色：≥80℃ 红色。
+fn temp_color(t: Option<f32>) -> u32 {
+    match t {
+        Some(v) if v >= 80.0 => C_RED,
+        _ => C_TEXT,
     }
 }
 
@@ -1175,22 +1258,10 @@ impl App {
     unsafe fn on_lbutton_down(&mut self, x: i32, y: i32) {
         let hit = self.lay.hit(x, y);
         self.pressed = Layout::control_id(hit);
-        match hit {
-            Hit::Slider if self.slider_enabled() => {
-                self.dragging = true;
-                SetCapture(self.hwnd);
-                self.update_slider_from_x(x, true);
-            }
-            _ => {}
-        }
         let _ = InvalidateRect(Some(self.hwnd), None, false);
     }
 
     unsafe fn on_mouse_move(&mut self, x: i32, y: i32) {
-        if self.dragging {
-            self.update_slider_from_x(x, true);
-            return;
-        }
         let hit = self.lay.hit(x, y);
         let id = Layout::control_id(hit);
         if id != self.hover {
@@ -1199,7 +1270,6 @@ impl App {
         }
         let cursor = match hit {
             Hit::None => IDC_ARROW,
-            Hit::Slider if !self.slider_enabled() => IDC_ARROW,
             _ => IDC_HAND,
         };
         if let Ok(c) = LoadCursorW(None, cursor) {
@@ -1208,16 +1278,6 @@ impl App {
     }
 
     unsafe fn on_lbutton_up(&mut self, x: i32, y: i32) {
-        if self.dragging {
-            self.dragging = false;
-            let _ = ReleaseCapture();
-            let hit = self.lay.hit(x, y);
-            if hit == Hit::Slider {
-                self.commit_slider();
-            }
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-            return;
-        }
         let pressed = self.pressed;
         self.pressed = 0;
         let hit = self.lay.hit(x, y);
@@ -1228,51 +1288,20 @@ impl App {
         let _ = InvalidateRect(Some(self.hwnd), None, false);
     }
 
-    fn slider_enabled(&self) -> bool {
-        let state = self.shared.lock();
-        state.realtime && !(state.smart_enabled && state.smart_available)
-    }
-
-    unsafe fn update_slider_from_x(&mut self, x: i32, throttle: bool) {
-        let track = self.lay.track;
-        let usable = (track.right - track.left - 2 * self.lay.thumb_r).max(1);
-        let clamped = (x - track.left - self.lay.thumb_r).clamp(0, usable);
-        let ratio = clamped as f32 / usable as f32;
-        let value = UI_MIN_RPM + (ratio * (UI_MAX_RPM - UI_MIN_RPM) as f32).round() as i32;
-        self.slider_value = value.clamp(UI_MIN_RPM, UI_MAX_RPM);
-        let now = Instant::now();
-        let should_send = match self.last_slider_send {
-            None => true,
-            Some(last) => throttle && now.duration_since(last) > Duration::from_millis(120),
-        };
-        if should_send {
-            self.last_slider_send = Some(now);
-            self.send(Request::SetRealtimeRpm(self.slider_value as u16));
-        }
-        let _ = InvalidateRect(Some(self.hwnd), None, false);
-    }
-
-    fn commit_slider(&mut self) {
-        let value = self.slider_value.clamp(UI_MIN_RPM, UI_MAX_RPM) as u16;
-        self.send(Request::SetRealtimeRpm(value));
-        let mut cfg = self.cfg.lock().unwrap();
-        cfg.last_mode = Some(LastMode::Realtime(value));
-        cfg.save();
-    }
-
     unsafe fn activate(&mut self, hit: Hit) {
         match hit {
             Hit::Gear(i) => {
                 let gear = GEARS[i];
+                if gear == Gear::Extreme && !self.shared.lock().turbo_allowed() {
+                    self.set_error("当前供电不足，超频挡需要 9V/20V 快充");
+                    return;
+                }
                 {
                     let mut cfg = self.cfg.lock().unwrap();
                     cfg.last_mode = Some(LastMode::Gear(gear));
                     cfg.save();
                 }
                 self.send(Request::SetGear(gear));
-            }
-            Hit::Slider => {
-                self.commit_slider();
             }
             Hit::Smart => {
                 let smart_enabled = self.shared.lock().smart_enabled;
@@ -1292,9 +1321,17 @@ impl App {
                 }
             }
             Hit::Rgb => {
-                // 官方在智能模式下强制使用「智能灯效」，灯光开关不可用。
-                if self.shared.lock().smart_enabled {
-                    return;
+                // 智能模式强制「智能灯效」，超频挡强制「超频灯效」。
+                {
+                    let smart_enabled = self.shared.lock().smart_enabled;
+                    if smart_enabled {
+                        return;
+                    }
+                    let turbo = matches!(self.shared.lock().gear, Some(Gear::Extreme));
+                    if turbo {
+                        self.set_error("超频挡使用超频专用灯效，切换到其他挡位后可调灯光");
+                        return;
+                    }
                 }
                 let on = self.shared.lock().rgb_on;
                 self.send(Request::SetRgb(!on));
@@ -1312,6 +1349,9 @@ impl App {
             }
             Hit::EditCurve => {
                 curve::open(self);
+            }
+            Hit::LightSettings => {
+                light::open(self);
             }
             Hit::Reconnect => {
                 self.send(Request::Reconnect);
@@ -1383,7 +1423,7 @@ unsafe extern "system" fn wndproc(
         WM_SETCURSOR => DefWindowProcW(hwnd, msg, wparam, lparam),
         WM_TRAY => {
             match lparam.0 as u32 & 0xFFFF {
-                WM_LBUTTONUP => {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                     let visible = app.visible;
                     app.show_main(!visible);
                 }
@@ -1406,15 +1446,17 @@ unsafe extern "system" fn wndproc(
             if app.exit_requested {
                 app.remove_tray();
                 PostQuitMessage(0);
-            } else if app.tray_added {
-                app.show_main(false);
-                if !app.balloon_shown {
-                    app.balloon_shown = true;
-                    app.show_balloon("BS1 散热器", "已最小化到托盘，点击托盘图标可重新打开");
-                }
             } else {
-                // 托盘不可用时退化为最小化，避免窗口消失后无法恢复。
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                // 关闭 = 收进托盘（不是最小化到任务栏）。托盘图标可能还没加成功，先补一次；
+                // 即使本次仍失败也隐藏窗口，绝不留在任务栏——再次运行本程序会唤起已有实例。
+                if !app.tray_added {
+                    app.add_tray();
+                }
+                app.show_main(false);
+                if app.tray_added && !app.balloon_shown {
+                    app.balloon_shown = true;
+                    app.show_balloon("BS1 散热器", "已最小化到托盘，右键托盘图标可打开界面或退出");
+                }
             }
             LRESULT(0)
         }
