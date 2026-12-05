@@ -751,6 +751,12 @@ impl App {
             );
             debug_log(&line);
             write_tray_log(&line);
+            if self.tray_retries == 0 {
+                self.shared.set_error(
+                    "托盘图标不可用：关闭窗口会最小化到任务栏（详见 exe 同目录 bs1ctl-tray.log）"
+                        .to_string(),
+                );
+            }
         }
     }
 

@@ -62,8 +62,8 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 目标转速平滑系数（每 500ms 向目标靠近 35%）。
 const SMOOTH_ALPHA: f32 = 0.35;
-/// 每 500ms 最多变化多少 RPM（≈280 RPM/s），避免风扇忽快忽慢。
-const MAX_STEP_RPM: f32 = 140.0;
+/// 每 500ms 最多变化多少 RPM（≈200 RPM/s），比官方更平滑，减少转速突变对风扇的冲击。
+const MAX_STEP_RPM: f32 = 100.0;
 /// 目标与设备目标的死区：小于该值不重复下发（防止 0x21 刷屏）。
 const DEADBAND_RPM: u16 = 12;
 
@@ -255,7 +255,13 @@ impl SmartController {
     pub fn update(&mut self, temp_c: Option<f32>, cfg: &SmartConfig, device_target: u16) -> Option<u16> {
         let temp = temp_c?;
         let raw = lookup_interpolated(&cfg.curve, temp).clamp(cfg.min_rpm as f32, cfg.max_rpm as f32);
-        let prev = self.smooth.unwrap_or(raw);
+        // 首次进入智能模式时从设备当前目标转速开始平滑（官方也是从设备当前状态继续），
+        // 避免「刚开智能就瞬间跳一大截」。
+        let prev = self.smooth.unwrap_or(if device_target > 0 {
+            device_target as f32
+        } else {
+            raw
+        });
         // 指数平滑
         let mut next = prev + (raw - prev) * SMOOTH_ALPHA;
         // 每周期限速（避免温度突变导致转速瞬间跳变）

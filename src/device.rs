@@ -45,7 +45,8 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
     let mut last_status: Option<protocol::Status> = None;
     let mut hb_index: u32 = 0;
     let mut last_keepalive = Instant::now();
-    let mut apply_last_mode = true;
+    // official: 启动时读取设备当前挡位/模式并显示，不强制覆盖。
+    let mut apply_last_mode = false;
     let mut mode_applied = false;
     let mut first_connect_attempt = true;
     let mut sensors = Sensors::new();
@@ -65,6 +66,9 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
 
     loop {
         if shared.is_shutting_down() {
+            if let Some(t) = transport.as_mut() {
+                shutdown_cleanup(t, &shared, &last_status, &cfg, &mut last_light_sig);
+            }
             break;
         }
 
@@ -214,6 +218,9 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
             }
         }
         if stopped {
+            if let Some(t) = transport.as_mut() {
+                shutdown_cleanup(t, &shared, &last_status, &cfg, &mut last_light_sig);
+            }
             break;
         }
 
@@ -250,8 +257,9 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                     last_status = None;
                     mode_applied = false;
                     // 智能模式优先于"恢复上次挡位"。
-                    apply_last_mode = !smart_enabled
-                        && cfg.lock().map(|c| c.last_mode.is_some()).unwrap_or(false);
+                    // official: 以设备当前状态为准（智能模式是否恢复只看配置）。
+                    apply_last_mode = false;
+                    let _ = smart_enabled;
                     smart.reset();
                     smart_light_mode = 0;
                     smart_light_initialized = false;
@@ -402,6 +410,31 @@ fn enter_smart(
     let mut st = shared.lock();
     st.realtime = true;
     st.gear = None;
+}
+
+/// 程序退出清理（对齐官方 CloseBSServiceAsync）：
+/// 若仍处于智能/实时模式，先 0x24 退出实时 → 0x44 00 清智能灯效 → 恢复用户灯效；
+/// 只是固定挡位时不发任何命令（设备保持挡位，与官方一致）。
+fn shutdown_cleanup(
+    t: &mut Box<dyn Transport>,
+    shared: &Arc<Shared>,
+    last_status: &Option<protocol::Status>,
+    cfg: &Arc<Mutex<AppConfig>>,
+    last_light_sig: &mut Option<u32>,
+) {
+    let (smart_on, realtime) = {
+        let st = shared.lock();
+        (st.smart_enabled, st.realtime)
+    };
+    let device_realtime = last_status.map(|s| s.realtime()).unwrap_or(false);
+    if !(smart_on || realtime || device_realtime) {
+        return;
+    }
+    let _ = t.write_frame(&protocol::cmd_exit_realtime());
+    thread::sleep(MODE_SWITCH_DELAY);
+    let _ = t.write_frame(&protocol::cmd_set_smart_light(0));
+    let light = cfg.lock().map(|c| c.light).unwrap_or_default();
+    let _ = upload_light(t, shared, light, last_light_sig, true);
 }
 
 /// 退出智能模式：0x24 退出实时 → 0x44 00 复位智能灯效 → 0x46 恢复进入前的灯开关。
