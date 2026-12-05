@@ -449,7 +449,7 @@ fn apply_smart_tick(
         }
         return;
     };
-    let mut smart_cfg = build_smart_config(cfg);
+    let mut smart_cfg = build_smart_config(cfg, shared.lock().power_mode.max_rpm());
     // 官方：5V 供电上限 2700，9V/20V 上限 3000；曲线/目标都按当前供电截断。
     // 智能上限跟随供电档位（官方：5V=2700，9V/20V 快充=3000）。
     let power_max = shared.lock().power_mode.max_rpm();
@@ -524,13 +524,16 @@ fn apply_smart_tick(
     }
 }
 
-fn build_smart_config(cfg: &Arc<Mutex<AppConfig>>) -> SmartConfig {
+fn build_smart_config(cfg: &Arc<Mutex<AppConfig>>, power_max: u16) -> SmartConfig {
     let mut sc = SmartConfig::default();
     if let Ok(c) = cfg.lock() {
         sc.enabled = c.smart_enabled;
-        if let Some(curve) = &c.smart_curve {
-            sc.curve = curve.clone();
-        }
+        sc.curve = c
+            .smart_curve
+            .clone()
+            .unwrap_or_else(|| crate::smart::default_curve(power_max));
+    } else {
+        sc.curve = crate::smart::default_curve(power_max);
     }
     sc
 }
