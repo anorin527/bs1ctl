@@ -1,6 +1,4 @@
-//! 配置持久化（INI），放在 `%APPDATA%\BS1Ctl\config.ini`。
-
-use std::fs;
+﻿use std::fs;
 use std::path::PathBuf;
 
 use crate::protocol::Gear;
@@ -17,10 +15,14 @@ pub struct AppConfig {
     pub last_mode: Option<LastMode>,
     /// 通电自启（设备侧设置，0x0C）。设备不提供回读，只能记录最后写入值。
     pub power_on_start: bool,
-    /// 窗口位置。
+    /// 智能转速是否开启（重连 / 重启后自动恢复）。
+    pub smart_enabled: bool,
+    /// 智能转速曲线覆盖（None = 使用内置默认曲线）。
+    pub smart_curve: Option<Vec<(f32, u16)>>,
+    /// 窗口位置（i32::MIN 表示未记录）。
     pub win_x: i32,
     pub win_y: i32,
-    /// 上次退出时窗口是否可见（false = 藏在托盘）。
+    /// 上次退出时窗口是否可见（false = 收在托盘里）。
     pub win_visible: bool,
 }
 
@@ -29,6 +31,8 @@ impl Default for AppConfig {
         AppConfig {
             last_mode: None,
             power_on_start: false,
+            smart_enabled: false,
+            smart_curve: None,
             win_x: i32::MIN,
             win_y: i32::MIN,
             win_visible: true,
@@ -64,6 +68,8 @@ impl AppConfig {
             match key {
                 "last_mode" => cfg.last_mode = parse_last_mode(value),
                 "power_on_start" => cfg.power_on_start = value == "1",
+                "smart_enabled" => cfg.smart_enabled = value == "1",
+                "smart_curve" => cfg.smart_curve = crate::smart::SmartConfig::parse_curve(value),
                 "win_x" => cfg.win_x = value.parse().unwrap_or(i32::MIN),
                 "win_y" => cfg.win_y = value.parse().unwrap_or(i32::MIN),
                 "win_visible" => cfg.win_visible = value != "0",
@@ -85,12 +91,15 @@ impl AppConfig {
             out.push_str(&format!("last_mode={value}\n"));
         }
         out.push_str(&format!("power_on_start={}\n", self.power_on_start as u8));
-        out.push_str("[window]\n");
-        if self.win_x != i32::MIN {
-            out.push_str(&format!("win_x={}\n", self.win_x));
+        out.push_str(&format!("smart_enabled={}\n", self.smart_enabled as u8));
+        if let Some(curve) = &self.smart_curve {
+            out.push_str(&format!(
+                "smart_curve={}\n",
+                crate::smart::SmartConfig::curve_to_string(curve)
+            ));
         }
-        if self.win_y != i32::MIN {
-            out.push_str(&format!("win_y={}\n", self.win_y));
+        if self.win_x != i32::MIN && self.win_y != i32::MIN {
+            out.push_str(&format!("win_x={}\nwin_y={}\n", self.win_x, self.win_y));
         }
         out.push_str(&format!("win_visible={}\n", self.win_visible as u8));
         let _ = fs::write(config_path(), out);

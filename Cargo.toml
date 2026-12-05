@@ -1,19 +1,25 @@
-[package]
+﻿[package]
 name = "bs1ctl"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
-authors = ["anorin527"]
-description = "Flydigi BS1 散热器极简 Windows 控制程序（Rust 重写官方 FlydigiSpaceStation 的散热器模块，单文件托盘小窗）"
+authors = ["earca"]
+description = "Flydigi BS1 散热器控制器：Rust 自绘轻量界面 + 命令行，替代官方 270MB 客户端"
 license = "MIT"
 repository = "https://github.com/anorin527/bs1ctl"
-readme = "README.md"
-keywords = ["flydigi", "bs1", "cooler", "windows", "ble"]
-categories = ["gui", "hardware-support"]
+
+[lib]
+name = "bs1ctl_core"
+path = "src/lib.rs"
+crate-type = ["rlib"]
 
 [[bin]]
 name = "bs1ctl"
-path = "src/main.rs"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "bs1ctl-gui"
+path = "src/bin/gui.rs"
 
 [dependencies]
 windows = { version = "0.62", features = [
@@ -32,14 +38,17 @@ windows = { version = "0.62", features = [
     "Win32_System_Registry",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_System_Performance",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_DeviceAndDriverInstallation",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Shell",
-    "Win32_UI_Controls",
-    "Win32_UI_HiDpi",
-    "Win32_Graphics_Gdi",
     "Win32_System_Diagnostics_Debug",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
 ] }
 
 [profile.release]

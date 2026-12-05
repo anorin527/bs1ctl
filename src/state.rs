@@ -1,4 +1,7 @@
 //! 界面线程与设备工作线程之间共享的状态。
+//!
+//! v0.2 起界面是本仓库自绘的 Rust 窗口（界面线程轮询 `Shared`），核心不再主动回调，
+//! 只把状态写进 `Shared`；命令通过 `Request` 通道下发。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,8 +43,17 @@ pub struct UiState {
     pub gear_table: [u16; 4],
     /// 最近一次错误（连接失败、写入失败等），为空表示无错误。
     pub last_error: String,
-    /// 状态帧计数，GUI 可据此判断是否收到过设备数据。
+    /// 状态帧计数，界面可据此判断是否收到过设备数据。
     pub frames_received: u64,
+    /// 温度读数（摄氏度）；None = 该来源不可用。
+    pub cpu_temp_c: Option<f32>,
+    pub gpu_temp_c: Option<f32>,
+    /// 智能转速是否开启。
+    pub smart_enabled: bool,
+    /// 智能控制最近一次下发的目标转速。
+    pub smart_target_rpm: u16,
+    /// 温度传感器是否有可用来源。
+    pub smart_available: bool,
 }
 
 impl Default for UiState {
@@ -60,6 +72,11 @@ impl Default for UiState {
             gear_table: [0; 4],
             last_error: String::new(),
             frames_received: 0,
+            cpu_temp_c: None,
+            gpu_temp_c: None,
+            smart_enabled: false,
+            smart_target_rpm: 0,
+            smart_available: false,
         }
     }
 }
@@ -70,6 +87,7 @@ pub enum Request {
     SetRealtimeRpm(u16),
     SetRgb(bool),
     SetPowerOnStart(bool),
+    SetSmart(bool),
     /// 断开并重新连接。
     Reconnect,
     Shutdown,
