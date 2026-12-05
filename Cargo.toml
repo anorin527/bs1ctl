@@ -1,9 +1,9 @@
 ﻿[package]
 name = "bs1ctl"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.82"
-authors = ["earca"]
+authors = ["anorin527"]
 description = "Flydigi BS1 散热器控制器：Rust 自绘轻量界面 + 命令行，替代官方 270MB 客户端"
 license = "MIT"
 repository = "https://github.com/anorin527/bs1ctl"

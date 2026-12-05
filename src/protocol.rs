@@ -1,4 +1,4 @@
-//! Flydigi BS1 散热器串口帧协议。
+﻿//! Flydigi BS1 散热器串口帧协议。
 //!
 //! 帧格式（两条传输层共用）：
 //! ```text
@@ -292,6 +292,14 @@ pub fn cmd_set_power_on_start(enabled: bool) -> Vec<u8> {
     build_frame(CMD_SET_POWER_ON_START, &[if enabled { 1 } else { 2 }])
 }
 
+/// 0x44「固件内置智能灯效」档位：0=关闭，1..4=温度档，5=超频专用。
+///
+/// 官方 BS1 进入智能转速后会强制 0x46 开灯，并按温度档位只发这一个字节，
+/// 颜色/动画/速率/亮度全部由固件决定（`analysis\out\smart-mode-research.md`）。
+pub fn cmd_set_smart_light(mode: u8) -> Vec<u8> {
+    build_frame(CMD_RGB_DYNAMIC_PARAM, &[mode.min(5)])
+}
+
 pub fn cmd_set_smart_start_stop(mode: SmartStartStop) -> Vec<u8> {
     let code = match mode {
         SmartStartStop::Off => 0u8,
@@ -313,6 +321,16 @@ pub fn keepalive_frame(realtime: bool, index: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn smart_light_frames_match_official_capture() {
+        use super::cmd_set_smart_light;
+        assert_eq!(cmd_set_smart_light(0), vec![0x5A, 0xA5, 0x44, 0x03, 0x00, 0x47]);
+        assert_eq!(cmd_set_smart_light(1), vec![0x5A, 0xA5, 0x44, 0x03, 0x01, 0x48]);
+        assert_eq!(cmd_set_smart_light(2), vec![0x5A, 0xA5, 0x44, 0x03, 0x02, 0x49]);
+        assert_eq!(cmd_set_smart_light(3), vec![0x5A, 0xA5, 0x44, 0x03, 0x03, 0x4A]);
+        assert_eq!(cmd_set_smart_light(4), vec![0x5A, 0xA5, 0x44, 0x03, 0x04, 0x4B]);
+    }
+
     use super::*;
 
     #[test]
