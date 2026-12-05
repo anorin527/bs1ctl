@@ -919,7 +919,7 @@ impl App {
                 while v <= max + 0.5 {
                     let a = angle(v);
                     let major = (v / 500.0 - (v / 500.0).round()).abs() < 0.01;
-                    let r1 = r_arc - spx(5.0, scale) as f32;
+                    let r1 = r_arc - spx(9.0, scale) as f32;
                     let r2 = r1 - if major { spx(7.0, scale) as f32 } else { spx(4.0, scale) as f32 };
                     let (mut x1, mut y1) = point(a, r1);
                     let (mut x2, mut y2) = point(a, r2);

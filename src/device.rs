@@ -451,11 +451,9 @@ fn apply_smart_tick(
     };
     let mut smart_cfg = build_smart_config(cfg);
     // 官方：5V 供电上限 2700，9V/20V 上限 3000；曲线/目标都按当前供电截断。
-    // 官方智能曲线在 BS1 上封顶 2700 RPM（3000 仅用于固定「超频」挡）。
-    smart_cfg.max_rpm = smart_cfg
-        .max_rpm
-        .min(crate::smart::DEFAULT_MAX_RPM)
-        .max(smart_cfg.min_rpm);
+    // 智能上限跟随供电档位（官方：5V=2700，9V/20V 快充=3000）。
+    let power_max = shared.lock().power_mode.max_rpm();
+    smart_cfg.max_rpm = power_max.max(smart_cfg.min_rpm);
 
     // 1) 实时模式以设备 0xEF 上报为准（官方 FanSpeedPrepareService.CheckAndStart）。
     let realtime = last_status.map(|s| s.realtime()).unwrap_or(false);

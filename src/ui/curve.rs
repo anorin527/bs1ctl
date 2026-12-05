@@ -136,8 +136,9 @@ impl CurveLayout {
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn open(app: &mut App) {
-    // 智能曲线上限固定为官方 BS1 的 2700 RPM（3000 只用于固定超频挡）。
-    PLOT_RPM_MAX.store(crate::smart::DEFAULT_MAX_RPM, std::sync::atomic::Ordering::Relaxed);
+    // Y 轴上限跟随供电（5V=2700，9V/20V=3000，与官方曲线编辑器一致）。
+    let power_max = app.shared.lock().power_max_rpm();
+    PLOT_RPM_MAX.store(power_max, std::sync::atomic::Ordering::Relaxed);
     if app.curve.hwnd == HWND::default() {
         if let Err(err) = create_window(app) {
             app.set_error(&format!("无法打开曲线编辑窗口：{err}"));
