@@ -79,7 +79,7 @@ cargo build --release
 # 产物：target\release\bs1ctl.exe
 ```
 
-可选：静态链接 CRT（发布版 CI 使用，exe 不依赖 VC++ 运行库）：
+可选：静态链接 CRT（发布版使用，exe 不依赖 VC++ 运行库）：
 
 ```powershell
 $env:RUSTFLAGS = "-C target-feature=+crt-static"
