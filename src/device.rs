@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::config::{AppConfig, LastMode};
 use crate::protocol::{self, Gear};
 use crate::sensors::Sensors;
-use crate::smart::{SmartConfig, SmartController, APPLY_INTERVAL, SAMPLE_INTERVAL};
+use crate::smart::{self, SmartConfig, SmartController, SAMPLE_INTERVAL};
 use crate::state::{ConnKind, Request, Shared};
 use crate::transport::{self, ReadResult, Transport};
 
@@ -47,7 +47,10 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
     let mut first_connect_attempt = true;
     let mut sensors = Sensors::new();
     let mut smart = SmartController::new();
-    // 启动后立刻采样一次温度，界面不必等到第一个 2 秒周期。
+    let mut smart_light_mode: u8 = 0;
+    let mut smart_light_initialized = false;
+    let mut rgb_on_before_smart = true;
+    // 启动后立刻采样一次温度，界面不必等到第一个采样周期。
     let mut last_sensor_poll = Instant::now() - SAMPLE_INTERVAL;
     let mut smart_user_disabled = false;
 
@@ -92,10 +95,21 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                         }
                     }
                     smart.reset();
+                    smart_light_mode = 0;
+                    smart_light_initialized = false;
                     if on && !sensors.available() {
                         shared.set_error("智能控制不可用：未检测到温度传感器（ACPI 热区 / NVML）");
                     } else if on {
                         shared.clear_error();
+                    }
+                    // 与官方一致：进入/退出智能时立即处理灯光与实时模式。
+                    if let Some(t) = transport.as_mut() {
+                        if on {
+                            rgb_on_before_smart = shared.lock().rgb_on;
+                            enter_smart(t, &shared, &last_status);
+                        } else {
+                            exit_smart(t, &shared, &mut last_status, rgb_on_before_smart);
+                        }
                     }
                 }
                 req => {
@@ -178,6 +192,8 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                     apply_last_mode = !smart_enabled
                         && cfg.lock().map(|c| c.last_mode.is_some()).unwrap_or(false);
                     smart.reset();
+                    smart_light_mode = 0;
+                    smart_light_initialized = false;
                     last_keepalive = Instant::now();
                     transport = Some(t);
                 }
@@ -240,9 +256,11 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                         &mut last_status,
                         &mut smart,
                         &cfg,
-                        reading.effective(),
+                        reading,
                         sensor_error(reading),
                         &mut last_keepalive,
+                        &mut smart_light_mode,
+                        &mut smart_light_initialized,
                     );
                 }
             }
@@ -278,35 +296,66 @@ fn sensor_error(reading: crate::sensors::TempReading) -> Option<&'static str> {
     }
 }
 
-/// 一个智能控制周期：温度 → 曲线 → （必要时进入实时模式）→ 0x21。
+/// 进入智能模式：与官方一致，先开灯（0x46 01），未处于实时模式时再发 0x23。
+fn enter_smart(
+    t: &mut Box<dyn Transport>,
+    shared: &Arc<Shared>,
+    last_status: &Option<protocol::Status>,
+) {
+    if t.write_frame(&protocol::cmd_set_rgb_enable(true)).is_err() {
+        return;
+    }
+    let realtime = last_status.map(|s| s.realtime()).unwrap_or(false);
+    if !realtime && t.write_frame(&protocol::cmd_enter_realtime()).is_ok() {
+        thread::sleep(MODE_SWITCH_DELAY);
+    }
+    let mut st = shared.lock();
+    st.realtime = true;
+    st.gear = None;
+}
+
+/// 退出智能模式：0x24 退出实时 → 0x44 00 复位智能灯效 → 0x46 恢复进入前的灯开关。
+fn exit_smart(
+    t: &mut Box<dyn Transport>,
+    shared: &Arc<Shared>,
+    last_status: &mut Option<protocol::Status>,
+    rgb_on_before_smart: bool,
+) {
+    let _ = t.write_frame(&protocol::cmd_exit_realtime());
+    thread::sleep(MODE_SWITCH_DELAY);
+    let _ = t.write_frame(&protocol::cmd_set_smart_light(0));
+    let _ = t.write_frame(&protocol::cmd_set_rgb_enable(rgb_on_before_smart));
+    if let Some(s) = last_status.as_mut() {
+        s.mode &= !0x01;
+    }
+    let mut st = shared.lock();
+    st.realtime = false;
+    st.smart_target_rpm = 0;
+}
+
+/// 一个智能控制周期（官方 500ms 循环）：
+/// 0x23（按 0xEF 判断）→ 0x46 开灯 + 按温度切 0x44 灯效档 → floor 查表 → 0x21（与设备目标去重）。
 fn apply_smart_tick(
     t: &mut Box<dyn Transport>,
     shared: &Arc<Shared>,
     last_status: &mut Option<protocol::Status>,
     smart: &mut SmartController,
     cfg: &Arc<Mutex<AppConfig>>,
-    temp_c: Option<f32>,
+    reading: crate::sensors::TempReading,
     temp_error: Option<&'static str>,
     last_keepalive: &mut Instant,
+    smart_light_mode: &mut u8,
+    smart_light_initialized: &mut bool,
 ) {
-    if temp_c.is_none() {
+    let Some(temp) = reading.effective() else {
         if let Some(msg) = temp_error {
             shared.set_error(msg);
         }
         return;
-    }
-    let smart_cfg = build_smart_config(cfg);
-    let now = Instant::now();
-    let Some(target) = smart.update(temp_c, &smart_cfg, now) else {
-        // 没到下发条件时，仍然把曲线目标显示到界面。
-        let filtered = smart.filtered_temp().unwrap_or(0.0);
-        let shown = crate::smart::interpolate(&smart_cfg.curve, filtered)
-            .clamp(smart_cfg.min_rpm, smart_cfg.max_rpm);
-        shared.lock().smart_target_rpm = shown;
-        return;
     };
+    let smart_cfg = build_smart_config(cfg);
 
-    // 确保处于实时模式（0x23），否则 0x21 不会生效。
+    // 1) 实时模式以设备 0xEF 上报为准（官方 FanSpeedPrepareService.CheckAndStart）。
     let realtime = last_status.map(|s| s.realtime()).unwrap_or(false);
     if !realtime {
         if let Err(e) = t.write_frame(&protocol::cmd_enter_realtime()) {
@@ -317,7 +366,43 @@ fn apply_smart_tick(
         if let Some(s) = last_status.as_mut() {
             s.mode |= 0x01;
         }
+        let mut st = shared.lock();
+        st.realtime = true;
+        st.gear = None;
     }
+
+    // 2) 智能灯效：首次强制开灯并选档，之后仅跨档时发 0x44（与官方 ModeChanged 一致）。
+    let cpu = reading.cpu_c.unwrap_or(temp);
+    let gpu = reading.gpu_c.unwrap_or(temp);
+    let mode = smart::light_mode(cpu, gpu, *smart_light_mode);
+    if !*smart_light_initialized {
+        let _ = t.write_frame(&protocol::cmd_set_rgb_enable(true));
+    }
+    if !*smart_light_initialized || mode != *smart_light_mode {
+        match t.write_frame(&protocol::cmd_set_smart_light(mode)) {
+            Ok(()) => {
+                *smart_light_mode = mode;
+                *smart_light_initialized = true;
+                let mut st = shared.lock();
+                st.rgb_on = true;
+            }
+            Err(e) => {
+                shared.set_error(format!("智能灯效设置失败: {e}"));
+            }
+        }
+    }
+
+    // 3) 目标转速：官方 floor 查表，且只在目标与设备当前目标不同时下发。
+    let device_target = last_status.map(|s| s.target_rpm).unwrap_or(0);
+    let target = match smart.update(Some(temp), &smart_cfg, device_target) {
+        Some(target) => target,
+        None => {
+            let shown = smart::lookup_floor(&smart_cfg.curve, temp)
+                .clamp(smart_cfg.min_rpm, smart_cfg.max_rpm);
+            shared.lock().smart_target_rpm = shown;
+            return;
+        }
+    };
     match t.write_frame(&protocol::cmd_set_realtime_rpm(target)) {
         Ok(()) => {
             *last_keepalive = Instant::now();
@@ -331,9 +416,6 @@ fn apply_smart_tick(
             st.gear = None;
             st.smart_target_rpm = target;
             st.last_error.clear();
-            drop(st);
-            // 固件需要时间响应，避免下一周期立刻再写。
-            let _ = APPLY_INTERVAL;
         }
         Err(e) => {
             shared.set_error(format!("智能控制设置转速失败: {e}"));
@@ -700,8 +782,8 @@ pub fn probe(actuate: bool) -> i32 {
     code
 }
 
-/// 无界面智能调速验证：连接设备，开启智能控制，运行 `seconds` 秒后恢复静音挡。
-/// 结果同时写入 `%TEMP%\bs1ctl-smart.log` 与控制台。
+/// 无界面智能调速验证：连接设备，按官方方式进入智能模式（含 0x44 智能灯效），
+/// 运行 `seconds` 秒后退出并恢复静音挡。结果同时写入 `%TEMP%\bs1ctl-smart.log` 与控制台。
 pub fn smart_cli(seconds: u64) -> i32 {
     let path = std::env::temp_dir().join("bs1ctl-smart.log");
     let mut log: Vec<String> = Vec::new();
@@ -713,7 +795,7 @@ pub fn smart_cli(seconds: u64) -> i32 {
         }};
     }
 
-    put!("bs1ctl 智能转速验证开始（{seconds}s）");
+    put!("bs1ctl 智能转速验证开始（{seconds}s，官方算法 + 智能灯效）");
     let mut sensors = Sensors::new();
     if !sensors.available() {
         put!("温度传感器不可用，无法验证智能控制");
@@ -730,23 +812,28 @@ pub fn smart_cli(seconds: u64) -> i32 {
     put!("已连接: {}", transport.device_label());
 
     let mut smart = SmartController::new();
-    // 使用用户保存的曲线；没有保存过则用默认曲线。
     let app_cfg = crate::config::AppConfig::load();
     let mut cfg = SmartConfig::default();
     cfg.enabled = true;
-    if let Some(curve) = app_cfg.smart_curve {
+    if let Some(curve) = app_cfg.smart_curve.clone() {
         cfg.curve = curve;
     }
     let mut last_status: Option<protocol::Status> = None;
     let mut last_keepalive = Instant::now();
     let started = Instant::now();
     let mut frames = 0u32;
-    let mut tick: u32 = 0;
+    let mut tick = 0u32;
+    let mut light_mode: u8 = 0;
+    let mut light_initialized = false;
+    let mut last_light_sent = 0u8;
+
+    // 进入智能：先按官方顺序开灯（0x46 01），实时模式/灯效档位在下个周期补发。
+    let _ = transport.write_frame(&protocol::cmd_set_rgb_enable(true));
 
     while started.elapsed() < Duration::from_secs(seconds) {
-        // 读一下设备推送，维持保活
+        // 读设备推送（0xEF 状态帧决定是否已在实时模式）
         for _ in 0..8 {
-            match transport.read_frame(Duration::from_millis(120)) {
+            match transport.read_frame(Duration::from_millis(160)) {
                 ReadResult::Frame(frame) => {
                     frames += 1;
                     if frame.checksum_ok && frame.command == protocol::CMD_STATUS_NOTIFY {
@@ -764,46 +851,75 @@ pub fn smart_cli(seconds: u64) -> i32 {
             }
             if tick % 2 == 0 && last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
                 last_keepalive = Instant::now();
-                let _ = transport
-                    .write_frame(&protocol::keepalive_frame(last_status.map(|s| s.realtime()).unwrap_or(false), tick));
+                let _ = transport.write_frame(&protocol::keepalive_frame(
+                    last_status.map(|s| s.realtime()).unwrap_or(false),
+                    tick,
+                ));
             }
         }
         tick += 1;
 
         let reading = sensors.poll();
-        println!(
-            "CPU={} GPU={}",
-            crate::sensors::fmt_temp(reading.cpu_c),
-            crate::sensors::fmt_temp(reading.gpu_c)
-        );
-        let now = Instant::now();
-        if let Some(target) = smart.update(reading.effective(), &cfg, now) {
-            let realtime = last_status.map(|s| s.realtime()).unwrap_or(false);
-            if !realtime {
-                let _ = transport.write_frame(&protocol::cmd_enter_realtime());
+        let Some(temp) = reading.effective() else {
+            thread::sleep(SAMPLE_INTERVAL);
+            continue;
+        };
+
+        // 实时模式（以 0xEF 为准）
+        let realtime = last_status.map(|s| s.realtime()).unwrap_or(false);
+        if !realtime {
+            if transport.write_frame(&protocol::cmd_enter_realtime()).is_ok() {
                 thread::sleep(MODE_SWITCH_DELAY);
                 if let Some(s) = last_status.as_mut() {
                     s.mode |= 0x01;
                 }
             }
-            match transport.write_frame(&protocol::cmd_set_realtime_rpm(target)) {
-                Ok(()) => put!(
-                    "温度 {} → 目标 {} RPM（平滑 {:?}）",
-                    crate::sensors::fmt_temp(reading.effective()),
-                    target,
-                    smart.filtered_temp()
-                ),
-                Err(e) => put!("设置转速失败: {e}"),
+        }
+
+        // 智能灯效：首次强制开灯 + 选档，之后仅跨档时发 0x44
+        let cpu = reading.cpu_c.unwrap_or(temp);
+        let gpu = reading.gpu_c.unwrap_or(temp);
+        let mode = smart::light_mode(cpu, gpu, light_mode);
+        if !light_initialized || mode != light_mode {
+            if transport.write_frame(&protocol::cmd_set_smart_light(mode)).is_ok() {
+                light_mode = mode;
+                light_initialized = true;
+                if mode != last_light_sent {
+                    last_light_sent = mode;
+                    put!("灯效档位 → m={mode}（CPU {} / GPU {}）", crate::sensors::fmt_temp(reading.cpu_c), crate::sensors::fmt_temp(reading.gpu_c));
+                }
             }
         }
-        thread::sleep(Duration::from_millis(500));
+
+        // 目标转速：官方 floor 查表 + 与设备目标去重
+        let device_target = last_status.map(|s| s.target_rpm).unwrap_or(0);
+        match smart.update(Some(temp), &cfg, device_target) {
+            Some(target) => match transport.write_frame(&protocol::cmd_set_realtime_rpm(target)) {
+                Ok(()) => put!(
+                    "{} → 目标 {} RPM（灯效 m={mode}）",
+                    crate::sensors::fmt_temp(Some(temp)),
+                    target
+                ),
+                Err(e) => put!("设置转速失败: {e}"),
+            },
+            None => put!(
+                "{} → 设备目标 {} RPM（无需下发，灯效 m={mode}）",
+                crate::sensors::fmt_temp(Some(temp)),
+                device_target
+            ),
+        }
+        thread::sleep(SAMPLE_INTERVAL);
     }
 
-    let _ = transport.write_frame(&protocol::cmd_set_fixed_gear(Gear::Quiet));
+    // 官方退出顺序：0x24 → 0x44 00 → 0x46 恢复开灯；最后回到静音挡。
+    let _ = transport.write_frame(&protocol::cmd_exit_realtime());
+    thread::sleep(MODE_SWITCH_DELAY);
+    let _ = transport.write_frame(&protocol::cmd_set_smart_light(0));
     let _ = transport.write_frame(&protocol::cmd_set_rgb_enable(true));
+    let _ = transport.write_frame(&protocol::cmd_set_fixed_gear(Gear::Quiet));
     transport.close();
     put!(
-        "结束：收到 {} 帧，已恢复静音挡。日志 {}",
+        "结束：收到 {} 帧，已退出智能并恢复静音挡。日志 {}",
         frames,
         path.display()
     );
