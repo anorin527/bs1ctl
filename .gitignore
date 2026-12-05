@@ -1,0 +1,14 @@
+# 构建产物
+/target/
+
+# 本地离线依赖（本仓库不提交 vendor）
+/vendor/
+
+# 日志与临时文件
+*.log
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
