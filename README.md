@@ -29,7 +29,8 @@
 **风扇**
 
 - 固定挡位：静音 / 标准 / 强劲 / 超频（对应固件 1–4 挡，`0x08`）；
-- 智能转速（与官方同算法）：读取 CPU（ACPI 热区）/ GPU（NVML）温度，取更热者查曲线线性插值得到目标转速，0.5 秒周期校准；每 0.5 秒最多变化 100 RPM（≈200 RPM/s）渐进切换，从设备当前目标起步，不突跳；
+- 智能转速（与官方同算法）：读取 CPU（ACPI 热区）/ GPU（NVML）温度，取更热者查曲线线性插值得到目标转速，0.5 秒周期校准；目标每 100 ms 最多变化 20 RPM（≈200 RPM/s）微步进，从设备当前目标起步，不突跳；
+- **实时转速显示与官方一致**：官方后台是 `while (!Close) { LoopTask(); Thread.Sleep(500); }`，每 500ms 读一次实测值 push 进 10 槽平均（≈5 秒窗口）；本程序同样按 500ms 采样、10 样本滑动平均（`AvgStack`，忽略 0 值），刷新节奏与官方一致；
   - 默认曲线随供电自动切换：5V 为官方配置曲线（30→1300 … 80~100→2700 RPM）；9V/20V 快充时 80°C 及以上节点抬到 3000（上限 3000）。曲线编辑器纵轴同步为 1000–3000，可拖动圆点、双击加点、右键删点、一键重置；
   - 目标转速会与设备 `0xEF` 上报的目标去重；进入实时模式、退出时恢复灯效与上次手动挡位。
 
@@ -112,7 +113,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 | 文件 | 大小 | 说明 |
 | --- | --- | --- |
-| `target\release\bs1ctl-gui.exe` | 598,528 B | 图形界面 + 托盘 + 图标 |
+| `target\release\bs1ctl-gui.exe` | 599,552 B | 图形界面 + 托盘 + 图标 |
 | `target\release\bs1ctl.exe` | 510,976 B | 命令行诊断工具 |
 
 构建脚本会静态链接 CRT（`RUSTFLAGS=-C target-feature=+crt-static`），因此产物不依赖 VC++ 运行库。**不需要** Windows App SDK、.NET 或任何系统级安装。`build.rs` 会在有 MinGW `windres` 时把 `assets/app.ico` 编进 exe（找不到 windres 时跳过图标并给出 warning，可用 `BS1CTL_NO_ICON=1` 显式关闭）。
@@ -139,7 +140,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 **智能转速**
 
 - 温度源：ACPI 热区（性能计数器 `\Thermal Zone Information(*)\High Precision Temperature`，0.1 K）+ NVIDIA NVML（运行时 `LoadLibrary("nvml.dll")`，无编译期依赖）；
-- 官方算法：取 CPU/GPU 更热者，查曲线（节点间线性插值）得到目标，500 ms 周期，目标与设备上报值相同则跳过；我方额外做了 100 RPM/500 ms 的渐进限速，从设备当前目标起步，避免突跳（官方是直接下发，靠设备电机惯性平滑）；灯效档位按温度阈值分 4 档（CPU 60/85/90 °C，GPU 60/76/80 °C）；
+- 官方算法：取 CPU/GPU 更热者，查曲线（节点间线性插值）得到目标，500 ms 周期，目标与设备上报值相同则跳过；我方额外做了 20 RPM/100 ms 的微步进限速，从设备当前目标起步，避免突跳；此外实时转速按官方滑动平均显示；灯效档位按温度阈值分 4 档（CPU 60/85/90 °C，GPU 60/76/80 °C）；
 - 温度源不可用时开关会提示「温度传感器不可用」，不影响手动控制。
 
 ## 目录结构

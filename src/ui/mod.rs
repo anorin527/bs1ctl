@@ -452,6 +452,12 @@ pub(crate) struct App {
     tray_created_msg: u32,
     pub(crate) curve: curve::CurveState,
     pub(crate) light: light::LightState,
+    /// 与官方一致的显示算法：设备实测转速以 100 RPM 为粒度，直接显示会一跳一跳；
+    /// 官方在 500ms 后台循环里每轮 push 一次、10 槽平均（≈5 秒窗口），这里同样按 500ms 采样。
+    rpm_avg: crate::avg::AvgStack,
+    last_avg_input: u16,
+    last_avg_push: Option<std::time::Instant>,
+    painted_rpm: u16,
 }
 
 impl App {
@@ -536,6 +542,10 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
             tray_created_msg: RegisterWindowMessageW(pcw(&wide("TaskbarCreated"))),
             curve: curve::CurveState::new(),
             light: light::LightState::new(),
+            rpm_avg: crate::avg::AvgStack::new(),
+            last_avg_input: 0,
+            last_avg_push: None,
+            painted_rpm: 0,
         });
         CTX.with(|c| c.set(&mut *app as *mut App));
 
@@ -639,7 +649,7 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
         );
 
         app.tray_retries = 40;
-        let _ = SetTimer(Some(hwnd), TIMER_ID, 300, None);
+        let _ = SetTimer(Some(hwnd), TIMER_ID, 100, None);
 
         if !start_hidden {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -953,7 +963,7 @@ impl App {
                 }
                 p.polyline(&red, spx(7.0, scale) as f32, 0xAAFF6B6B);
                 // 当前转速进度弧
-                let cur = state.current_rpm.min(power_max as u16) as f32;
+                let cur = self.rpm_avg.avg() as f32;
                 if cur > 1.0 {
                     let upto = (cur / max).clamp(0.0, 1.0);
                     let steps = 40;
@@ -1143,7 +1153,7 @@ impl App {
         let rpm_text = if matches!(state.conn, ConnKind::Off) {
             "—".to_string()
         } else {
-            state.current_rpm.to_string()
+            self.rpm_avg.avg().to_string()
         };
         text_out(hdc, &rpm_text, lay.rpm, f.huge, C_TEXT, DT_LEFT);
         let num_w = text_width(hdc, &rpm_text, f.huge);
@@ -1478,12 +1488,27 @@ unsafe extern "system" fn wndproc(
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
             if wparam.0 == TIMER_ID {
-                let view = match app.shared.try_lock() {
-                    Some(state) => View::capture(&state),
-                    None => app.view.clone(),
+                let (view, actual) = match app.shared.try_lock() {
+                    Some(state) => (View::capture(&state), state.current_rpm),
+                    None => (app.view.clone(), app.last_avg_input),
                 };
-                if view != app.view {
+                // 官方节奏：后台 `while (!Close) { LoopTask(); Thread.Sleep(500); }`，
+                // 每 500ms 读一次最新实测值 push 进 10 槽滑动平均（≈5 秒窗口）。
+                let now = std::time::Instant::now();
+                let due = app
+                    .last_avg_push
+                    .map(|t| now.duration_since(t) >= std::time::Duration::from_millis(500))
+                    .unwrap_or(true);
+                if due && actual != 0 {
+                    app.rpm_avg.push(actual);
+                    app.last_avg_input = actual;
+                    app.last_avg_push = Some(now);
+                }
+                let shown = app.rpm_avg.avg();
+                let need_repaint = view != app.view || shown != app.painted_rpm;
+                if need_repaint {
                     app.view = view;
+                    app.painted_rpm = shown;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 if !app.tray_added && app.tray_retries > 0 {

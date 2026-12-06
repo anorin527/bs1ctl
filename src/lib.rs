@@ -4,6 +4,7 @@
 //! - `bs1ctl`：命令行诊断/验证工具。
 
 pub mod autostart;
+pub mod avg;
 pub mod ble;
 pub mod config;
 pub mod device;
