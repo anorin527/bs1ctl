@@ -9,7 +9,7 @@ use crate::config::{AppConfig, LastMode};
 use crate::protocol::{self, Gear};
 use crate::rgb::{self, LightSettings, RgbMode};
 use crate::sensors::Sensors;
-use crate::smart::{self, SmartConfig, SmartController, SAMPLE_INTERVAL};
+use crate::smart::{self, SmartConfig, SmartController, SAMPLE_INTERVAL, TICK_INTERVAL};
 use crate::state::{ConnKind, Request, Shared};
 use crate::transport::{self, ReadResult, Transport};
 
@@ -56,6 +56,9 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
     let mut rgb_on_before_smart = true;
     // 启动后立刻采样一次温度，界面不必等到第一个采样周期。
     let mut last_sensor_poll = Instant::now() - SAMPLE_INTERVAL;
+    // 智能目标微步进：每 TICK_INTERVAL 更新一次，温度沿用最近一次采样。
+    let mut last_smart_tick = Instant::now();
+    let mut last_reading = crate::sensors::TempReading { cpu_c: None, gpu_c: None };
     let mut smart_user_disabled = false;
     // 当前连接已上传的灯效签名（None = 本次连接还没传过）。
     let mut last_light_sig: Option<u32> = None;
@@ -335,17 +338,18 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
             }
         }
 
-        // 4) 温度采样 + 智能调速
+        // 4) 温度采样（500ms）+ 智能调速微步进（100ms）
         if last_sensor_poll.elapsed() >= SAMPLE_INTERVAL {
             last_sensor_poll = Instant::now();
-            let reading = sensors.poll();
-            let smart_enabled = {
-                let mut st = shared.lock();
-                st.cpu_temp_c = reading.cpu_c;
-                st.gpu_temp_c = reading.gpu_c;
-                st.smart_available = sensors.available();
-                st.smart_enabled
-            };
+            last_reading = sensors.poll();
+            let mut st = shared.lock();
+            st.cpu_temp_c = last_reading.cpu_c;
+            st.gpu_temp_c = last_reading.gpu_c;
+            st.smart_available = sensors.available();
+        }
+        if last_smart_tick.elapsed() >= TICK_INTERVAL {
+            last_smart_tick = Instant::now();
+            let smart_enabled = shared.lock().smart_enabled;
             if smart_enabled {
                 if let Some(t) = transport.as_mut() {
                     apply_smart_tick(
@@ -354,8 +358,8 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                         &mut last_status,
                         &mut smart,
                         &cfg,
-                        reading,
-                        sensor_error(reading),
+                        last_reading,
+                        sensor_error(last_reading),
                         &mut last_keepalive,
                         &mut smart_light_mode,
                         &mut smart_light_initialized,
@@ -1102,9 +1106,10 @@ pub fn smart_cli(seconds: u64) -> i32 {
 
         let reading = sensors.poll();
         let Some(temp) = reading.effective() else {
-            thread::sleep(SAMPLE_INTERVAL);
+            thread::sleep(TICK_INTERVAL);
             continue;
         };
+        let do_log = tick % 5 == 1;
 
         // 实时模式（以 0xEF 为准）
         let realtime = last_status.map(|s| s.realtime()).unwrap_or(false);
@@ -1136,20 +1141,28 @@ pub fn smart_cli(seconds: u64) -> i32 {
         let device_target = last_status.map(|s| s.target_rpm).unwrap_or(0);
         match smart.update(Some(temp), &cfg, device_target) {
             Some(target) => match transport.write_frame(&protocol::cmd_set_realtime_rpm(target)) {
-                Ok(()) => put!(
-                    "{} → 目标 {} RPM（灯效 m={mode}）",
-                    crate::sensors::fmt_temp(Some(temp)),
-                    target
-                ),
+                Ok(()) => {
+                    if do_log {
+                        put!(
+                            "{} → 目标 {} RPM（灯效 m={mode}）",
+                            crate::sensors::fmt_temp(Some(temp)),
+                            target
+                        );
+                    }
+                }
                 Err(e) => put!("设置转速失败: {e}"),
             },
-            None => put!(
-                "{} → 设备目标 {} RPM（无需下发，灯效 m={mode}）",
-                crate::sensors::fmt_temp(Some(temp)),
-                device_target
-            ),
+            None => {
+                if do_log {
+                    put!(
+                        "{} → 设备目标 {} RPM（无需下发，灯效 m={mode}）",
+                        crate::sensors::fmt_temp(Some(temp)),
+                        device_target
+                    );
+                }
+            }
         }
-        thread::sleep(SAMPLE_INTERVAL);
+        thread::sleep(TICK_INTERVAL);
     }
 
     // 官方退出顺序：0x24 → 0x44 00 → 0x46 恢复开灯；最后回到静音挡。

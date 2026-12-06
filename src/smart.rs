@@ -59,11 +59,14 @@ pub const DEFAULT_MAX_RPM: u16 = 2700;
 
 /// 官方采样/下发周期：配置页打开时 500ms。
 pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+/// 智能目标更新的最小步进周期：比温度采样快 5 倍，目标转速按 20 RPM 微步进，
+/// 让指针/目标数字连续移动而不是 100 RPM 一跳。
+pub const TICK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 目标转速平滑系数（每 500ms 向目标靠近 35%）。
 const SMOOTH_ALPHA: f32 = 0.35;
-/// 每 500ms 最多变化多少 RPM（≈200 RPM/s），比官方更平滑，减少转速突变对风扇的冲击。
-const MAX_STEP_RPM: f32 = 100.0;
+/// 每个 TICK_INTERVAL（100ms）最多变化多少 RPM（≈200 RPM/s），比官方更平滑，减少转速突变对风扇的冲击。
+const MAX_STEP_RPM: f32 = 20.0;
 /// 目标与设备目标的死区：小于该值不重复下发（防止 0x21 刷屏）。
 const DEADBAND_RPM: u16 = 12;
 
@@ -344,13 +347,13 @@ mod tests {
         cfg.min_rpm = 1000;
         // 首次 60℃：直接给 2000（无平滑历史）
         assert_eq!(ctl.update(Some(60.0), &cfg, 0), Some(2000));
-        // 温度突然升到 90℃：第一拍最多 +140 → 2140 左右，而不是直接 3300
+        // 温度突然升到 90℃：第一拍最多 +20 → 2020，而不是直接 3300
         let first = ctl.update(Some(90.0), &cfg, 0).unwrap();
         assert!(first > 2000 && first <= 2000 + MAX_STEP_RPM as u16);
-        // 继续多拍后逐步逼近 3300（每拍最多 +140，指数收敛）
+        // 继续多拍后逐步逼近 3300（每拍最多 +20）
         let mut last = first;
         let mut sends = 1;
-        for _ in 0..40 {
+        for _ in 0..90 {
             if let Some(v) = ctl.update(Some(90.0), &cfg, 0) {
                 last = v;
                 sends += 1;

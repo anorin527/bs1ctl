@@ -128,7 +128,7 @@ impl LightLayout {
             let row = i / 9;
             let col = i % 9;
             let cx = 24.0 + col as f32 * 56.0 + 14.0;
-            let cy = 190.0 + row as f32 * 44.0;
+            let cy = 198.0 + row as f32 * 44.0;
             swatches[i] = srect(cx, cy, 28.0, 28.0, scale);
         }
         LightLayout {
