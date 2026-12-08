@@ -32,6 +32,8 @@ pub struct WorkerHandle {
 }
 
 pub fn spawn(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>) -> WorkerHandle {
+    let power_on_start = cfg.lock().map(|c| c.power_on_start).unwrap_or_default();
+    shared.lock().power_on_start = power_on_start;
     let (tx, rx) = std::sync::mpsc::channel();
     let join = thread::Builder::new()
         .name("bs1-device".into())
@@ -157,6 +159,23 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                         }
                     }
                     continue;
+                }
+                Request::SetPowerOnStart(on) => {
+                    let Some(t) = transport.as_mut() else {
+                        shared.set_error("连接 BS1 后才能设置通电自启");
+                        continue;
+                    };
+                    match set_power_on_start(t.as_mut(), &shared, on) {
+                        Ok(()) => {
+                            if let Ok(mut c) = cfg.lock() {
+                                c.power_on_start = on;
+                                c.save();
+                            }
+                            shared.clear_error();
+                            last_keepalive = Instant::now();
+                        }
+                        Err(e) => shared.set_error(format!("通电自启设置失败: {e}")),
+                    }
                 }
                 req => {
                     // 手动调挡位/转速会退出智能控制，避免两个控制源打架。
@@ -577,13 +596,19 @@ fn build_smart_config(cfg: &Arc<Mutex<AppConfig>>, power_max: u16) -> SmartConfi
     sc
 }
 
+fn set_power_on_start(t: &mut dyn Transport, shared: &Shared, on: bool) -> Result<(), String> {
+    t.write_frame(&protocol::cmd_set_power_on_start(on))?;
+    // 固件没有回读命令。界面只显示最近一次发送成功的值。
+    shared.lock().power_on_start = on;
+    Ok(())
+}
+
 /// 未连接时把用户意图记进配置，等连上后应用。
 fn remember_request(cfg: &Arc<Mutex<AppConfig>>, req: Request) {
     let Ok(mut cfg) = cfg.lock() else { return };
     match req {
         Request::SetGear(g) => cfg.last_mode = Some(LastMode::Gear(g)),
         Request::SetRealtimeRpm(rpm) => cfg.last_mode = Some(LastMode::Realtime(rpm)),
-        Request::SetPowerOnStart(on) => cfg.power_on_start = on,
         Request::SetLight(settings) => cfg.light = settings,
         _ => {}
     }
@@ -606,9 +631,10 @@ fn execute(
         Request::SetRgb(on) => t.write_frame(&protocol::cmd_set_rgb_enable(on)),
         // SetLight 在主循环里处理（需要上传整帧 + 去重）。
         Request::SetLight(_) => Ok(()),
-        Request::SetPowerOnStart(on) => t.write_frame(&protocol::cmd_set_power_on_start(on)),
-        // SetSmart 在主循环里处理，不走设备写入。
-        Request::SetSmart(_) | Request::Reconnect | Request::Shutdown => Ok(()),
+        // 这些请求由主循环单独处理。
+        Request::SetPowerOnStart(_) | Request::SetSmart(_) | Request::Reconnect | Request::Shutdown => {
+            Ok(())
+        }
     }
 }
 
@@ -1178,4 +1204,72 @@ pub fn smart_cli(seconds: u64) -> i32 {
         path.display()
     );
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct PowerOnStartTransport {
+        sent: Vec<Vec<u8>>,
+        disconnected: bool,
+    }
+
+    impl Transport for PowerOnStartTransport {
+        fn kind(&self) -> ConnKind {
+            ConnKind::Ble
+        }
+
+        fn device_label(&self) -> String {
+            "BS1 test".into()
+        }
+
+        fn read_frame(&mut self, _timeout: Duration) -> ReadResult {
+            ReadResult::Timeout
+        }
+
+        fn write_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+            if self.disconnected {
+                return Err("disconnected".into());
+            }
+            self.sent.push(frame.to_vec());
+            Ok(())
+        }
+
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn power_on_start_updates_after_enabling_and_disabling() {
+        let shared = Shared::new();
+        let mut transport = PowerOnStartTransport::default();
+
+        set_power_on_start(&mut transport, &shared, true).unwrap();
+        assert!(shared.lock().power_on_start);
+
+        set_power_on_start(&mut transport, &shared, false).unwrap();
+        assert!(!shared.lock().power_on_start);
+        assert_eq!(
+            transport.sent,
+            [
+                protocol::cmd_set_power_on_start(true),
+                protocol::cmd_set_power_on_start(false),
+            ]
+        );
+    }
+
+    #[test]
+    fn power_on_start_preserves_previous_state_on_write_error() {
+        let shared = Shared::new();
+        shared.lock().power_on_start = true;
+        let mut transport = PowerOnStartTransport {
+            disconnected: true,
+            ..PowerOnStartTransport::default()
+        };
+
+        assert!(set_power_on_start(&mut transport, &shared, false).is_err());
+        assert!(shared.lock().power_on_start);
+        assert!(transport.sent.is_empty());
+    }
 }
