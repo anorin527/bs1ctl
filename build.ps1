@@ -9,7 +9,16 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 }
 
 # 静态链接 CRT：产物不依赖 VC++ 运行库，便于单文件分发。
-$env:RUSTFLAGS = "-C target-feature=+crt-static"
+# 编译期路径使用中性前缀。
+$rustFlags = @(
+    "-C", "target-feature=+crt-static",
+    "--remap-path-prefix=$PSScriptRoot=bs1ctl"
+)
+if ($env:USERPROFILE) {
+    $rustFlags += "--remap-path-prefix=$($env:USERPROFILE)=~"
+}
+$env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]31
+Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 
 Push-Location $PSScriptRoot
 try {

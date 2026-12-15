@@ -1,2 +1,4 @@
 // bs1ctl 应用图标（ID 1，供 LoadIconW / 资源管理器 / 任务栏使用）
 1 ICON "app.ico"
+// 每显示器 DPI 感知 + asInvoker；没有它时 Windows 会把整个窗口按位图拉伸而导致发糊。
+1 24 "app.manifest"

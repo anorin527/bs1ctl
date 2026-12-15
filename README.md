@@ -1,6 +1,6 @@
-﻿# bs1ctl — Flydigi BS1 散热器的极简控制器
+# bs1ctl — Flydigi BS1 散热器的极简控制器
 
-用 Rust 重写的 [Flydigi BS1](https://www.flydigi.com/) 笔记本压风式散热底座控制器：单文件 **585 KB**、单进程、无第三方运行库、无广告无遥测，只保留「让风扇和灯光正常工作」所需的功能。逐字节复刻官方的智能转速算法与智能灯效。
+用 Rust 重写的 [Flydigi BS1](https://www.flydigi.com/) 笔记本压风式散热底座控制器：单文件 **596 KB**、单进程、无第三方运行库、无广告无遥测，只保留「让风扇和灯光正常工作」所需的功能。逐字节复刻官方的智能转速算法与智能灯效。
 
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?logo=windows)](https://www.microsoft.com/windows)
@@ -13,9 +13,9 @@
 
 而散热器本身只说一种 7 字节帧格式的串口协议。本项目用 Rust 重写了其中最小可用子集：
 
-- **单文件 580 KB**，静态链接 CRT，无需安装 .NET / VC++ 运行库；
+- **单文件 596 KB**，静态链接 CRT，无需安装 .NET / VC++ 运行库；
 - **单进程**，启动即用，空闲时约 3 秒一次保活；
-- 深色自绘界面，接近 WinUI 3 的观感，但不引入任何 UI 框架；
+- 冷调深色自绘界面：渐变信息卡、分段挡位、胶囊开关、速度表与常驻提示条，不引入任何 UI 框架；
 - 自绘矢量图标（风扇几何图形），窗口 / 任务栏 / 托盘都有，不依赖任何图片资源。
 
 ## 截图
@@ -50,14 +50,15 @@
 - 托盘常驻：左键显示/隐藏，右键菜单「打开界面 / 退出」；关闭按钮收进托盘（首次关闭弹气泡提示），`--tray` 启动后直接驻留托盘；托盘注册失败时自动重试 40 次，仍失败会退化为最小化到任务栏（日志见 exe 同目录 `bs1ctl-tray.log`），再次运行程序会唤起已有实例；
 - 启动/重连后**以设备当前状态为准**（读取 `0x25`/`0xEF`）：设备在固定挡位就显示该挡位，不再用本机缓存覆盖；
 - 退出程序时对齐官方：智能模式先 `0x24` 退出实时并恢复灯光，固定挡位则不发任何命令、设备保持现状；
-- 配置持久化到 `%APPDATA%\BS1Ctl\config.ini`（上次挡位、曲线、灯光）；
-- DPI 自适应、Win11 深色标题栏、悬停/按下/选中三态反馈；信息区/控制区两张卡片分组，主窗口客户区 440×440（窗口约 446×469）；「编辑转速曲线」按钮放在智能转速同一行右侧，主界面保持紧凑。
+- 配置持久化到 `%APPDATA%\BS1Ctl\config.ini`（上次挡位、曲线、灯光、窗口位置）；窗口位置在启动时会夹回可见桌面，避免换显示器后窗口跑到屏幕外；
+- Per-Monitor V2 DPI 自适应（清单随 exe 内嵌）、Win11 深色标题栏、悬停/按下/选中三态反馈；主窗口客户区 440×446（窗口约 442×473），状态胶囊、大号转速、温度芯片、速度表、分段挡位与提示条层次清晰；「编辑曲线」放在智能转速同一行右侧；
+- 提示条常驻显示：错误不再只在未连接时可见；也会解释智能模式接管灯光、超频挡需要快充供电、关闭窗口后仍在后台运行等状态；
 
 ## 与官方客户端对比
 
 | | 官方 FlydigiSpaceStation | bs1ctl |
 | --- | --- | --- |
-| 安装体积 | 272.5 MB / 1051 文件 | **1 个 exe，580 KB** |
+| 安装体积 | 272.5 MB / 1051 文件 | **1 个 exe，596 KB** |
 | 运行依赖 | .NET 6 运行时、VC++、多个驱动/服务 | 无（静态 CRT） |
 | 进程 | 主程序 + LibBLE/LibHID/LibTemperatureSensor + 服务 + 驱动 | **单进程** |
 | 基础风扇/挡位控制 | 有 | 有 |
@@ -77,12 +78,13 @@
 
 ## 使用说明
 
-界面自上而下分三张卡片：
+界面自上而下分为信息卡、控制卡、提示条与底部按钮：
 
 | 区域 | 内容 |
 | --- | --- |
-| 信息区 | 连接状态（USB/蓝牙，颜色圆点）、设备名、当前转速（大号字 + RPM 单位）、当前模式与目标转速、CPU / GPU 温度、错误提示 |
-| 控制区 | 固定挡位四按钮；智能转速开关；「编辑转速曲线」按钮；灯光 / 通电自启 / 开机自启三个开关 |
+| 信息区 | 状态胶囊（USB/蓝牙）、固件版本、设备名、当前转速、目标转速与速度表、CPU / GPU 温度芯片、当前模式 |
+| 控制区 | 分段式固定挡位四按钮（附带供电与最高转速）；智能转速与「编辑曲线」；灯光 / 通电自启 / 开机自启三个开关（标签和开关整体都可点） |
+| 提示条 | 错误优先展示；无错误时显示模式说明、快充要求或「关闭窗口后仍在后台运行」等提示 |
 | 曲线编辑 | 点「编辑转速曲线」打开图表编辑窗口（横轴 20–100 °C、纵轴 1000–3000 RPM，上限随供电 5V=2700 / 快充=3000；快充时默认曲线 80°C 以上为 3000；拖动圆点调整，双击空白处添加，右键删除，可重置为官方默认曲线） |
 | 底部 | 重新连接 / 灯光设置 / 退出（关闭按钮收进托盘，托盘不可用时最小化） |
 
@@ -113,10 +115,10 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 | 文件 | 大小 | 说明 |
 | --- | --- | --- |
-| `target\release\bs1ctl-gui.exe` | 599,552 B | 图形界面 + 托盘 + 图标 |
-| `target\release\bs1ctl.exe` | 510,976 B | 命令行诊断工具 |
+| `target\release\bs1ctl-gui.exe` | 609,792 B | 图形界面 + 托盘 + 图标 + DPI 清单 |
+| `target\release\bs1ctl.exe` | 521,216 B | 命令行诊断工具 |
 
-构建脚本会静态链接 CRT（`RUSTFLAGS=-C target-feature=+crt-static`），因此产物不依赖 VC++ 运行库。**不需要** Windows App SDK、.NET 或任何系统级安装。`build.rs` 会在有 MinGW `windres` 时把 `assets/app.ico` 编进 exe（找不到 windres 时跳过图标并给出 warning，可用 `BS1CTL_NO_ICON=1` 显式关闭）。
+构建脚本启用静态 CRT（`-C target-feature=+crt-static`），产物不依赖 VC++ 运行库。**不需要** Windows App SDK、.NET 或任何系统级安装。`build.rs` 会在有 MinGW `windres` 时把 `assets/app.ico` 与 `assets/app.manifest`（Per-Monitor V2 DPI 感知、asInvoker）编进 exe（找不到 windres 时跳过资源并给出 warning，可用 `BS1CTL_NO_ICON=1` 显式关闭）。
 
 > 本项目开发环境没有可用的 crates.io TLS（schannel），依赖通过离线 vendor 目录提供；在正常网络环境下直接 `cargo build --release` 即可。离线搭建细节见 [docs/research/build-environment.md](docs/research/build-environment.md)。
 
@@ -127,7 +129,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 - 只用 `windows` crate 的 Win32 绑定（`Win32_Graphics_Gdi` + `GdiPlus` + `Dwm` + `WindowsAndMessaging`），没有 egui/iced/Slint 之类的 UI 框架；
 - 卡片、圆角按钮、胶囊开关用 GDI+ 路径绘制（抗锯齿），文字用 GDI `DrawTextW`（ClearType 中文）；
 - 所有控件都是命中测试出来的虚拟控件（无子窗口、无 `EDIT`），双缓冲绘制，窗口只有一个 HWND，无闪烁；
-- 设计系统：`#1B1B1B` 背景 / `#262626` 卡片 / `#4CC2FF` 强调色，圆角分级，字号与颜色分级，DPI 按 96 dpi 逻辑坐标缩放；
+- 设计系统：`#0B1118` 背景、`#182837 → #121B25` 信息卡渐变、`#56C8FF` 强调色，14px 卡片 / 9px 控件圆角；字号与颜色分级，DPI 按 96 dpi 逻辑坐标缩放；
 - 图标是 Pillow 脚本生成的超采样矢量几何图形（`assets/icons/` 里保留了 4 个候选），`windres` 编译进 exe 作为窗口/任务栏/托盘图标。
 
 **传输层**（详见 [docs/PROTOCOL.md](docs/PROTOCOL.md)）
@@ -148,10 +150,11 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 bs1ctl/
 ├─ Cargo.toml             # 双 bin：bs1ctl-gui（GUI）、bs1ctl（CLI）
-├─ build.rs               # windres 编译 assets/app.rc → 图标资源
+├─ build.rs               # windres 编译 assets/app.rc → 图标 + DPI 清单
 ├─ build.ps1              # 一键构建 + 测试
 ├─ assets/
 │  ├─ app.rc / app.ico    # 当前使用的图标
+│  ├─ app.manifest        # Per-Monitor V2 DPI 感知 / asInvoker
 │  └─ icons/              # 候选图标（png + 多尺寸 ico）
 ├─ src/
 │  ├─ lib.rs              # 核心库入口
@@ -181,7 +184,7 @@ bs1ctl/
 - 通电自启无法回读，界面显示的是最后一次写入值；
 - 智能转速依赖 ACPI 热区/NVML，个别机器上可能拿不到温度（此时只能用固定挡位）；
 - 智能灯效的颜色/动画/速率由设备固件决定，程序只能选择温度档位（与官方一致）；
-- 托盘图标依赖资源管理器；若托盘不可用（例如未登录桌面），关闭窗口仍会隐藏，再次运行程序会唤起已有窗口。
+- 托盘图标依赖资源管理器；若托盘不可用（例如未登录桌面），程序会改为显示/最小化主窗口并在提示条报错，不会静默消失。
 
 ## 研究资料
 

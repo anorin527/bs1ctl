@@ -1,4 +1,4 @@
-//! 把应用图标（assets/app.ico）编译进 exe 资源。
+//! 把应用图标（assets/app.ico）和 DPI 清单（assets/app.manifest）编译进 exe 资源。
 //!
 //! 优先用 MinGW 的 `windres`；没有 windres（例如只装了 MSVC 工具链）时自动跳过，
 //! 程序仍能正常编译运行，只是 exe 没有资源图标（窗口/托盘仍会加载默认图标）。
@@ -12,6 +12,7 @@ fn main() {
     let rc = assets.join("app.rc");
     println!("cargo:rerun-if-changed={}", rc.display());
     println!("cargo:rerun-if-changed={}", assets.join("app.ico").display());
+    println!("cargo:rerun-if-changed={}", assets.join("app.manifest").display());
 
     if std::env::var_os("BS1CTL_NO_ICON").is_some() {
         return;

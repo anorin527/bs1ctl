@@ -1,4 +1,4 @@
-﻿//! 自绘 UI 的公共绘图基础设施：调色板、字体、GDI+ 绘制器、文字输出。
+//! 自绘 UI 的公共绘图基础设施：调色板、字体、GDI+ 绘制器、文字输出。
 //!
 //! 所有界面（主窗口、曲线编辑窗口）共用这里的调色板与字体，保证风格一致。
 
@@ -15,37 +15,46 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::GdiPlus::{
     GdipAddPathArc, GdipAddPathLine, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
-    GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
-    GdipDeletePen, GdipDrawLineI, GdipDrawLinesI, GdipDrawPath, GdipFillEllipseI, GdipFillPath, GdipFlush,
-    GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap, LineCapRound, LineJoinRound, Point,
-    GdipSetSmoothingMode, GpBrush, GpGraphics, GpPath, GpPen, GpSolidFill, FillModeAlternate,
-    FlushIntentionSync, SmoothingModeAntiAlias, UnitPixel,
+    GdipCreateLineBrushFromRectI, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush,
+    GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDrawLineI, GdipDrawLinesI, GdipDrawPath,
+    GdipFillEllipseI, GdipFillPath, GdipFlush, GdipSetPenEndCap, GdipSetPenLineJoin,
+    GdipSetPenStartCap, GdipSetSmoothingMode, FillModeAlternate, FlushIntentionSync, GpBrush,
+    GpGraphics, GpLineGradient, GpPath, GpPen, GpSolidFill, LineCapRound, LineJoinRound,
+    LinearGradientModeVertical, Point, SmoothingModeAntiAlias, UnitPixel, WrapModeTile,
 };
 
 // ---------------------------------------------------------------------------
 // 调色板（GDI+ ARGB，0xAARRGGBB）
 // ---------------------------------------------------------------------------
 
-pub const C_BG: u32 = 0xFF1B1B1B;
-pub const C_CARD: u32 = 0xFF262626;
-pub const C_CARD_HI: u32 = 0xFF2B2B2B;
-pub const C_BORDER: u32 = 0xFF343434;
-pub const C_GRID: u32 = 0xFF2E2E2E;
-pub const C_GRID_HI: u32 = 0xFF3A3A3A;
-pub const C_TEXT: u32 = 0xFFFFFFFF;
-pub const C_TEXT2: u32 = 0xFFB0B0B0;
-pub const C_TEXT3: u32 = 0xFF8A8A8A;
-pub const C_ACCENT: u32 = 0xFF4CC2FF;
-pub const C_ACCENT_HOVER: u32 = 0xFF74D2FF;
-pub const C_ACCENT_DARK: u32 = 0xFF08222E;
-pub const C_ACCENT_SOFT: u32 = 0x334CC2FF;
-pub const C_BTN: u32 = 0xFF303030;
-pub const C_BTN_HOVER: u32 = 0xFF3A3A3A;
-pub const C_BTN_PRESS: u32 = 0xFF272727;
-pub const C_TRACK: u32 = 0xFF3A3A3A;
-pub const C_RED: u32 = 0xFFFF6B6B;
-pub const C_GREEN: u32 = 0xFF5BD38A;
-pub const C_AMBER: u32 = 0xFFE0A030;
+pub const C_BG: u32 = 0xFF0B1118;
+pub const C_BG_TOP: u32 = 0xFF111B26;
+pub const C_CARD: u32 = 0xFF121B25;
+pub const C_CARD_TOP: u32 = 0xFF182837;
+pub const C_CARD_HI: u32 = 0xFF1E2D3C;
+pub const C_BORDER: u32 = 0xFF26384A;
+pub const C_GRID: u32 = 0xFF223142;
+pub const C_GRID_HI: u32 = 0xFF2E4154;
+pub const C_TEXT: u32 = 0xFFF4F8FC;
+pub const C_TEXT2: u32 = 0xFFA9B8CA;
+pub const C_TEXT3: u32 = 0xFF7D8FA4;
+pub const C_ACCENT: u32 = 0xFF56C8FF;
+pub const C_ACCENT_HOVER: u32 = 0xFF8BDBFF;
+pub const C_ACCENT_DARK: u32 = 0xFF042130;
+pub const C_ACCENT_SOFT: u32 = 0x2B56C8FF;
+pub const C_BTN: u32 = 0xFF1B2A39;
+pub const C_BTN_HOVER: u32 = 0xFF293D51;
+pub const C_BTN_PRESS: u32 = 0xFF12202D;
+pub const C_BTN_DISABLED: u32 = 0xFF141F2A;
+pub const C_TRACK: u32 = 0xFF293B4D;
+pub const C_TRACK_HOVER: u32 = 0xFF354A60;
+pub const C_TRACK_DISABLED: u32 = 0xFF182531;
+pub const C_CHIP: u32 = 0xFF1A2B3C;
+pub const C_RED: u32 = 0xFFFF7A7A;
+pub const C_RED_SOFT: u32 = 0x2BFF7A7A;
+pub const C_GREEN: u32 = 0xFF59DFA0;
+pub const C_AMBER: u32 = 0xFFF2B55C;
+pub const C_AMBER_SOFT: u32 = 0x2BF2B55C;
 
 // 文本对齐（与 DT_* 数值一致，便于和 DRAW_TEXT_FORMAT 组合）
 pub const DT_LEFT: u32 = 0x0000;
@@ -73,6 +82,10 @@ pub fn colorref(argb: u32) -> COLORREF {
     let g = (argb >> 8) & 0xFF;
     let b = argb & 0xFF;
     COLORREF(r | (g << 8) | (b << 16))
+}
+
+pub fn with_alpha(argb: u32, alpha: u8) -> u32 {
+    (argb & 0x00FF_FFFF) | ((alpha as u32) << 24)
 }
 
 pub fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
@@ -123,7 +136,7 @@ impl Fonts {
             tiny: make_font(12.0 * scale, 400),
             small: make_font(14.0 * scale, 400),
             normal: make_font(17.0 * scale, 500),
-            huge: make_font(36.0 * scale, 700),
+            huge: make_font(40.0 * scale, 700),
         }
     }
 
@@ -263,6 +276,38 @@ impl Painter {
                 r.right - r.left,
                 r.bottom - r.top,
             );
+            let _ = GdipDeleteBrush(brush as *mut GpBrush);
+        }
+    }
+
+    /// 竖向渐变（用于背景与主信息卡）；`top` / `bottom` 为 GDI+ ARGB。
+    pub fn fill_round_gradient(&self, r: RECT, radius: f32, top: u32, bottom: u32) {
+        unsafe {
+            let mut brush: *mut GpLineGradient = std::ptr::null_mut();
+            let gp_rect = windows::Win32::Graphics::GdiPlus::Rect {
+                X: r.left,
+                Y: r.top,
+                Width: r.right - r.left,
+                Height: r.bottom - r.top,
+            };
+            if GdipCreateLineBrushFromRectI(
+                &gp_rect,
+                top,
+                bottom,
+                LinearGradientModeVertical,
+                WrapModeTile,
+                &mut brush,
+            )
+            .0
+                != 0
+            {
+                return;
+            }
+            let path = round_path(r, radius);
+            if !path.is_null() {
+                let _ = GdipFillPath(self.g, brush as *mut GpBrush, path);
+                let _ = GdipDeletePath(path);
+            }
             let _ = GdipDeleteBrush(brush as *mut GpBrush);
         }
     }

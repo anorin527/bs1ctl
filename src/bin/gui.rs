@@ -14,6 +14,9 @@ use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_SHOW};
 
 use bs1ctl_core::config::AppConfig;
@@ -41,6 +44,11 @@ unsafe fn activate_existing(start_hidden: bool) {
 }
 
 fn main() {
+    // 正常情况下内嵌清单已设置 Per-Monitor V2；这里是没有 windres 时漏嵌清单的兜底。
+    // 清单先到时该调用会返回失败（已设置），忽略即可。
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let start_hidden = std::env::args().any(|arg| arg == "--tray");
 
     // SAFETY: 只创建命名互斥量；句柄活到进程结束即可，无需显式关闭。

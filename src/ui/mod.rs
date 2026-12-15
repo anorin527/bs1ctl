@@ -1,4 +1,4 @@
-﻿//! 轻量自绘图形界面：主窗口 + 托盘 + 曲线编辑二级窗口。
+//! 轻量自绘图形界面：主窗口 + 托盘 + 曲线编辑二级窗口。
 //!
 //! 设计原则：
 //! - 零第三方 UI 依赖：Win32 窗口 + GDI+ 自绘 + GDI `DrawTextW` 中文渲染；
@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{
     NIF_INFO, NIIF_INFO, NIM_MODIFY,
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
@@ -34,13 +35,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON,
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics,
-    LoadCursorW, LoadIconW, MSG, MF_STRING, PostMessageW, PostQuitMessage,
+    GetWindowRect, IsIconic, LoadCursorW, LoadIconW, MSG, MF_STRING, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, IDC_ARROW,
-    IDC_HAND, IDI_APPLICATION, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE,
-    SW_SHOW, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    IDC_HAND, IDI_APPLICATION, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION,
     WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
@@ -52,9 +54,10 @@ use crate::state::{ConnKind, Request, Shared, UiState};
 
 use painter::{
     center_y, colorref, contains, lparam_xy, pcw, rect, srect, spx, text_out, text_width, wide, Fonts,
-    Painter,
-    C_ACCENT, C_ACCENT_DARK, C_ACCENT_HOVER, C_AMBER, C_BG, C_BORDER, C_BTN, C_BTN_HOVER,
-    C_CARD, C_GRID, C_RED, C_TEXT, C_TEXT2, C_TEXT3, C_TRACK, DT_CENTER, DT_LEFT, DT_RIGHT,
+    Painter, with_alpha, C_ACCENT, C_ACCENT_DARK, C_ACCENT_HOVER, C_ACCENT_SOFT, C_AMBER,
+    C_AMBER_SOFT, C_BG, C_BG_TOP, C_BORDER, C_BTN, C_BTN_DISABLED, C_BTN_HOVER, C_BTN_PRESS,
+    C_CARD, C_CARD_TOP, C_CHIP, C_GRID, C_RED, C_RED_SOFT, C_TEXT, C_TEXT2, C_TEXT3, C_TRACK,
+    C_TRACK_DISABLED, C_TRACK_HOVER, DT_CENTER, DT_LEFT, DT_RIGHT,
 };
 
 pub const WINDOW_TITLE: &str = "BS1 散热器";
@@ -67,6 +70,8 @@ const TIMER_ID: usize = 1;
 const TRAY_UID: u32 = 1;
 const CMD_SHOW: usize = 9001;
 const CMD_EXIT: usize = 9002;
+/// WM_MOUSELEAVE 在 Windows SDK 的 Controls 头里，WindowsAndMessaging 模块没导出。
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const GEARS: [Gear; 4] = [Gear::Quiet, Gear::Standard, Gear::Performance, Gear::Extreme];
 
@@ -227,7 +232,7 @@ impl View {
 // 布局
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     None,
     Gear(usize),
@@ -246,33 +251,38 @@ struct Layout {
     client_h: i32,
     info: RECT,
     ctrl: RECT,
-    // 信息区
+    // 信息区：状态胶囊 / 设备 / 主读数 / 温度芯片 + 右侧速度表
     dot: (i32, i32),
+    status_pill: RECT,
     status_value: RECT,
     firmware: RECT,
     device: RECT,
-    /// 设备行右侧的供电模式文字。
     rpm: RECT,
-    /// 信息卡右侧的纵向转速刻度表。
     gauge: RECT,
     rpm_unit: (i32, i32),
     mode: RECT,
     target: RECT,
-    error: RECT,
+    cpu_chip: RECT,
+    gpu_chip: RECT,
     cpu_label: RECT,
     cpu_value: RECT,
     gpu_label: RECT,
     gpu_value: RECT,
-    // 控制区
+    // 控制区：分段挡位 / 智能调速行 / 三个开关
     gear_title: RECT,
+    power_info: RECT,
+    gear_track: RECT,
     gear_btns: [RECT; 4],
     smart_label: RECT,
     smart_pill: RECT,
+    smart_hint: RECT,
+    smart_hit: RECT,
+    sw_group: [RECT; 3],
     sw_label: [RECT; 3],
     sw_pill: [RECT; 3],
-    // 曲线编辑按钮（位于智能转速行）
     edit_btn: RECT,
-    // 底部
+    // 提示条与底部按钮
+    notice: RECT,
     reconnect: RECT,
     light_btn: RECT,
     exit: RECT,
@@ -289,60 +299,74 @@ impl Layout {
             *y += h + 8.0;
             r
         };
-        let info = card(218.0, &mut y);
-        let ctrl = card(150.0, &mut y);
-        let bottom_y = y;
-        let client_h = spx(bottom_y + 44.0, scale);
-        let cx = |v: f32| pad + v; // 卡片内左边距 12
+        let info = card(194.0, &mut y);
+        let ctrl = card(148.0, &mut y);
+        let notice = srect(28.0, y, 384.0, 24.0, scale);
+        let buttons_y = y + 32.0;
+        let client_h = spx(buttons_y + 34.0 + 10.0, scale);
 
-        // ---- 信息区：状态 / 设备 / 转速 / 温度 / 模式 ----
-        // 统一 12px 行距 + 14px 上下留白；左侧内容除状态圆点外全部从 x=24 起。
+        // 两张卡片统一 16px 内边距；所有内容列从 x=28 起到 x=412 止。
+        let left = pad + 16.0;
+        let content = inner - 32.0;
+
+        // ---- 信息卡 ----
         let iy = info.top as f32 / scale;
-        let dot = (spx(cx(16.0), scale), spx(iy + 25.0, scale));
-        let status_value = srect(cx(30.0), iy + 14.0, 260.0, 22.0, scale);
-        let firmware = srect(cx(290.0), iy + 15.0, 114.0, 20.0, scale);
-        let device = srect(cx(12.0), iy + 44.0, 250.0, 24.0, scale);
-        let rpm = srect(cx(12.0), iy + 74.0, 220.0, 58.0, scale);
-        let rpm_unit = (spx(cx(12.0), scale), spx(iy + 91.0, scale));
-        let target = srect(cx(258.0), iy + 158.0, 160.0, 20.0, scale);
-        let gauge = srect(cx(266.0), iy + 40.0, 144.0, 128.0, scale);
-        let cpu_label = srect(cx(12.0), iy + 142.0, 34.0, 16.0, scale);
-        let cpu_value = srect(cx(48.0), iy + 138.0, 100.0, 24.0, scale);
-        let gpu_label = srect(cx(134.0), iy + 142.0, 34.0, 16.0, scale);
-        let gpu_value = srect(cx(168.0), iy + 138.0, 100.0, 24.0, scale);
-        let mode = srect(cx(12.0), iy + 172.0, 392.0, 24.0, scale);
-        let error = srect(cx(12.0), iy + 172.0, 392.0, 24.0, scale);
+        let status_pill = srect(left, iy + 12.0, 146.0, 24.0, scale);
+        let dot = (
+            spx(left + 14.0, scale),
+            spx(iy + 24.0, scale),
+        );
+        let status_value = srect(left + 25.0, iy + 12.0, 116.0, 24.0, scale);
+        let firmware = srect(left + content - 124.0, iy + 12.0, 124.0, 24.0, scale);
+        let device = srect(left, iy + 40.0, 280.0, 24.0, scale);
+        let rpm = srect(left - 1.0, iy + 62.0, 245.0, 56.0, scale);
+        let rpm_unit = (spx(left, scale), spx(iy + 84.0, scale));
+        let target = srect(left + content - 136.0, iy + 147.0, 136.0, 24.0, scale);
+        let gauge = srect(left + content - 136.0, iy + 29.0, 136.0, 112.0, scale);
+        let cpu_chip = srect(left, iy + 126.0, 112.0, 28.0, scale);
+        let gpu_chip = srect(left + 120.0, iy + 126.0, 112.0, 28.0, scale);
+        let cpu_label = srect(left + 11.0, iy + 126.0, 28.0, 28.0, scale);
+        let cpu_value = srect(left + 39.0, iy + 126.0, 68.0, 28.0, scale);
+        let gpu_label = srect(left + 131.0, iy + 126.0, 28.0, 28.0, scale);
+        let gpu_value = srect(left + 159.0, iy + 126.0, 68.0, 28.0, scale);
+        let mode = srect(left, iy + 160.0, 238.0, 22.0, scale);
 
-        // ---- 控制区：挡位 / 转速滑杆 / 智能开关 / 系统开关 ----
+        // ---- 控制卡 ----
         let cy = ctrl.top as f32 / scale;
-        let gear_title = srect(cx(12.0), cy + 10.0, 200.0, 18.0, scale);
-        // 4 个挡位按钮等宽等高，正好铺满内容宽度 392（24 → 416）
-        let btn_w = 92.0;
-        let btn_gap = 8.0;
+        let gear_title = srect(left, cy + 10.0, 180.0, 20.0, scale);
+        let power_info = srect(left, cy + 10.0, content, 20.0, scale);
+        let gear_track = srect(left - 4.0, cy + 34.0, content + 8.0, 42.0, scale);
+        let gear_w = (content - 12.0) / 4.0;
         let mut gear_btns = [RECT::default(); 4];
         for (i, slot) in gear_btns.iter_mut().enumerate() {
-            *slot = srect(cx(12.0), cy + 32.0, btn_w, 36.0, scale);
-            slot.left += spx((btn_w + btn_gap) * i as f32, scale);
-            slot.right += spx((btn_w + btn_gap) * i as f32, scale);
+            *slot = srect(
+                left + (gear_w + 4.0) * i as f32,
+                cy + 38.0,
+                gear_w,
+                34.0,
+                scale,
+            );
         }
-        let smart_label = srect(cx(12.0), cy + 84.0, 100.0, 24.0, scale);
-        let smart_pill = srect(cx(84.0), cy + 86.0, 44.0, 22.0, scale);
-        let edit_btn = srect(pad + inner - 12.0 - 104.0, cy + 84.0, 104.0, 26.0, scale);
-        // 三个系统开关：组宽 = 文字宽 + 8 + 胶囊 42，剩余空间三等分成组间距，
-        // 这样三组整体铺满 24..416，组间距一致。
-        let sw_label_x = [12.0f32, 141.0, 298.0];
-        let sw_pill_x = [48.0f32, 205.0, 362.0];
+        let smart_label = srect(left, cy + 85.0, 64.0, 28.0, scale);
+        let smart_pill = srect(left + 70.0, cy + 87.0, 42.0, 24.0, scale);
+        let smart_hint = srect(left + 124.0, cy + 87.0, 142.0, 24.0, scale);
+        let smart_hit = srect(left, cy + 83.0, 116.0, 32.0, scale);
+        let edit_btn = srect(left + content - 108.0, cy + 85.0, 108.0, 28.0, scale);
+        let col_w = content / 3.0;
+        let mut sw_group = [RECT::default(); 3];
         let mut sw_label = [RECT::default(); 3];
         let mut sw_pill = [RECT::default(); 3];
         for i in 0..3 {
-            sw_label[i] = srect(cx(sw_label_x[i]), cy + 118.0, 80.0, 22.0, scale);
-            sw_pill[i] = srect(cx(sw_pill_x[i]), cy + 118.0, 42.0, 22.0, scale);
+            let gx = left + col_w * i as f32;
+            sw_group[i] = srect(gx, cy + 118.0, col_w, 30.0, scale);
+            sw_label[i] = srect(gx, cy + 120.0, col_w - 50.0, 26.0, scale);
+            sw_pill[i] = srect(gx + col_w - 46.0, cy + 120.0, 42.0, 24.0, scale);
         }
 
-        // ---- 底部 ----
-        let reconnect = srect(pad + 12.0, bottom_y, 130.0, 32.0, scale);
-        let light_btn = srect(pad + 12.0 + 130.0 + 12.0, bottom_y, 104.0, 32.0, scale);
-        let exit = srect(pad + inner - 12.0 - 110.0, bottom_y, 110.0, 32.0, scale);
+        // ---- 提示条与底部按钮 ----
+        let reconnect = srect(left, buttons_y, 112.0, 34.0, scale);
+        let light_btn = srect(left + 120.0, buttons_y, 112.0, 34.0, scale);
+        let exit = srect(left + content - 78.0, buttons_y, 78.0, 34.0, scale);
 
         Layout {
             client_w,
@@ -350,6 +374,7 @@ impl Layout {
             info,
             ctrl,
             dot,
+            status_pill,
             status_value,
             firmware,
             device,
@@ -358,18 +383,25 @@ impl Layout {
             rpm_unit,
             mode,
             target,
-            error,
+            cpu_chip,
+            gpu_chip,
             cpu_label,
             cpu_value,
             gpu_label,
             gpu_value,
             gear_title,
+            power_info,
+            gear_track,
             gear_btns,
             smart_label,
             smart_pill,
+            smart_hint,
+            smart_hit,
+            sw_group,
             sw_label,
             sw_pill,
             edit_btn,
+            notice,
             reconnect,
             light_btn,
             exit,
@@ -382,17 +414,13 @@ impl Layout {
                 return Hit::Gear(i);
             }
         }
-        if contains(&self.smart_pill, x, y) {
+        if contains(&self.smart_hit, x, y) {
             return Hit::Smart;
         }
-        if contains(&self.sw_pill[0], x, y) {
-            return Hit::Rgb;
-        }
-        if contains(&self.sw_pill[1], x, y) {
-            return Hit::Power;
-        }
-        if contains(&self.sw_pill[2], x, y) {
-            return Hit::Autostart;
+        for (i, hit) in [Hit::Rgb, Hit::Power, Hit::Autostart].into_iter().enumerate() {
+            if contains(&self.sw_group[i], x, y) {
+                return hit;
+            }
         }
         if contains(&self.edit_btn, x, y) {
             return Hit::EditCurve;
@@ -413,7 +441,7 @@ impl Layout {
         match hit {
             Hit::None => 0,
             Hit::Gear(i) => ID_GEAR0 + i as u32,
-                Hit::Smart => ID_SMART,
+            Hit::Smart => ID_SMART,
             Hit::Rgb => ID_RGB,
             Hit::Power => ID_POWER,
             Hit::Autostart => ID_AUTOSTART,
@@ -423,6 +451,106 @@ impl Layout {
             Hit::Exit => ID_EXIT,
         }
     }
+}
+
+fn is_connected(conn: ConnKind) -> bool {
+    matches!(conn, ConnKind::Ble | ConnKind::Hid)
+}
+
+/// 「智能调速接管中」只看逻辑开关；温度不可用时由错误提示条说明原因，
+/// 仍然允许用户关闭智能开关或编辑曲线。
+fn smart_active(state: &UiState) -> bool {
+    is_connected(state.conn) && state.smart_enabled
+}
+
+/// 虚拟控件是否可操作。不可用时既不显示手型光标，也不触发出错提示。
+fn control_enabled(hit: Hit, state: &UiState) -> bool {
+    let connected = is_connected(state.conn);
+    let smart = smart_active(state);
+    let turbo_gear = connected && matches!(state.gear, Some(Gear::Extreme));
+    match hit {
+        Hit::None => false,
+        Hit::Gear(i) => {
+            connected && (GEARS.get(i).copied() != Some(Gear::Extreme) || state.turbo_allowed())
+        }
+        // 传感器不可用时不能开启智能；但已开启的状态仍允许用户点一下关掉它。
+        Hit::Smart => connected && (state.smart_available || state.smart_enabled),
+        Hit::Rgb => connected && !smart && !turbo_gear,
+        Hit::Power => connected,
+        Hit::Autostart => true,
+        Hit::EditCurve => smart,
+        Hit::LightSettings => connected && !smart && !turbo_gear,
+        Hit::Reconnect | Hit::Exit => true,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeTone {
+    Error,
+    Active,
+    Warn,
+    Hint,
+}
+
+/// 把最常见的底层错误折叠成适合单行提示条的长度；未知错误原样显示。
+fn friendly_error(error: &str) -> String {
+    if error.contains("未找到 USB 连接的 Flydigi BS1") || error.contains("未发现 Flydigi BS1") {
+        "未发现 BS1 · 请打开散热器并退出官方客户端".to_string()
+    } else if error.contains("智能控制不可用") {
+        "未检测到温度传感器，无法启用智能转速".to_string()
+    } else if error.starts_with("超频挡需要") {
+        "超频挡需要 9V / 20V 快充供电".to_string()
+    } else {
+        error.to_string()
+    }
+}
+
+/// 主窗口提示条始终只占一行：错误优先，其次是当前模式的有用解释。
+fn notice_for(state: &UiState) -> (String, NoticeTone) {
+    let connected = is_connected(state.conn);
+    if !state.last_error.is_empty() {
+        return (friendly_error(&state.last_error), NoticeTone::Error);
+    }
+    if smart_active(state) {
+        return (
+            "智能调速已接管转速与灯效".to_string(),
+            NoticeTone::Active,
+        );
+    }
+    if connected && !state.smart_available {
+        return (
+            "未检测到温度传感器，无法启用智能转速".to_string(),
+            NoticeTone::Warn,
+        );
+    }
+    if connected && matches!(state.gear, Some(Gear::Extreme)) {
+        return (
+            "超频挡使用专用灯效，切换到其他挡位后可调灯光".to_string(),
+            NoticeTone::Warn,
+        );
+    }
+    if connected && !state.turbo_allowed() {
+        return (
+            "超频挡需要 9V / 20V 快充供电".to_string(),
+            NoticeTone::Warn,
+        );
+    }
+    if connected {
+        return (
+            "关闭窗口后仍会在后台保持连接".to_string(),
+            NoticeTone::Hint,
+        );
+    }
+    if state.conn == ConnKind::Connecting {
+        return (
+            "正在查找 BS1，插线优先，其次蓝牙".to_string(),
+            NoticeTone::Hint,
+        );
+    }
+    (
+        "打开散热器并退出官方客户端，程序会自动连接".to_string(),
+        NoticeTone::Hint,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -601,8 +729,11 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
                 ((sw - win_w) / 2, (sh - win_h) / 2)
             }
         };
-        x = x.max(0);
-        y = y.max(0);
+        // 显示器拔掉 / 分辨率缩小 / DPI 改变后，旧的配置坐标可能落在屏幕外。
+        // 按「虚拟桌面」边界把窗口夹回可见区域，多显示器负坐标也能保留。
+        let (vx, vy, vw, vh) = virtual_screen_bounds();
+        x = clamp_axis(x, vx, vw, win_w);
+        y = clamp_axis(y, vy, vh, win_h);
 
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -648,15 +779,17 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
             std::mem::size_of::<i32>() as u32,
         );
 
+        // 必须先真正尝试添加托盘，再决定 --tray 是否隐藏窗口。
+        // （旧顺序先判断 app.tray_added，此时它必然为 false，--tray 每次都会露出窗口。）
         app.tray_retries = 40;
+        app.add_tray();
         let _ = SetTimer(Some(hwnd), TIMER_ID, 100, None);
 
-        if !start_hidden {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
-        } else if !app.tray_added {
-            // 托盘不可用时不能静默隐藏（否则用户无处点开），退化为显示主窗口。
-            debug_log("tray: 启动时托盘不可用，改为显示主窗口（--tray 失效）");
+        if should_show_on_start(start_hidden, app.tray_added) {
+            if start_hidden && !app.tray_added {
+                // 托盘不可用时不能静默隐藏（否则用户无处点开），退化为显示主窗口。
+                debug_log("tray: 启动时托盘不可用，改为显示主窗口（--tray 失效）");
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
         }
@@ -681,7 +814,15 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
             let _ = worker.join.join();
         }
         {
-            let cfg = app.cfg.lock().unwrap();
+            let mut cfg = app.cfg.lock().unwrap();
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok() && !IsIconic(hwnd).as_bool() {
+                // 配置里一直有 win_x / win_y，但旧代码只读取、从未写回，实际窗口位置
+                // 永远停在默认居中位置。退出时把真实位置与可见性写回。
+                cfg.win_x = wr.left;
+                cfg.win_y = wr.top;
+                cfg.win_visible = app.visible;
+            }
             cfg.save();
         }
         app.fonts.delete();
@@ -693,6 +834,28 @@ pub fn run(cfg: Arc<Mutex<AppConfig>>, start_hidden: bool) -> i32 {
         CTX.with(|c| c.set(std::ptr::null_mut()));
         0
     }
+}
+
+fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    }
+}
+
+/// 普通启动总是显示窗口；`--tray` 只有在托盘已经真正注册成功时才保持隐藏。
+fn should_show_on_start(start_hidden: bool, tray_added: bool) -> bool {
+    !start_hidden || !tray_added
+}
+
+/// 在一维上把窗口起点夹到 [low, low + total - extent]；窗口比屏幕大时贴左/上边。
+fn clamp_axis(pos: i32, low: i32, total: i32, extent: i32) -> i32 {
+    let max = low.saturating_add(total.saturating_sub(extent));
+    pos.clamp(low, max.max(low))
 }
 
 unsafe fn resolve_scale() -> f32 {
@@ -889,58 +1052,86 @@ impl App {
             None => self.state_cache.clone().unwrap_or_default(),
         };
 
+        let connected = is_connected(state.conn);
+        let smart_on = smart_active(&state);
+        let power_max = state.power_max_rpm().max(1) as f32;
+        let hover = self.hover;
+        let pressed = self.pressed;
+        let (notice_text, notice_tone) = notice_for(&state);
+
         // 背景
         let full = rect(0, 0, lay.client_w, lay.client_h);
         FillRect(hdc, &full, self.bg_brush);
 
-        let smart_on = state.smart_enabled && state.smart_available;
-        let power_max = state.power_max_rpm() as i32;
-        let turbo_allowed = state.turbo_allowed();
         if let Some(p) = Painter::new(hdc) {
-            for card in [lay.info, lay.ctrl] {
-                p.fill_round(card, 10.0 * scale, C_CARD);
-                p.stroke_round(card, 10.0 * scale, 1.0 * scale, C_BORDER);
-            }
+            // 背景与主信息卡用很轻的竖向渐变拉开层次，控制卡保持干净的实色。
+            p.fill_round_gradient(full, 0.0, C_BG_TOP, C_BG);
+            p.fill_round_gradient(lay.info, 14.0 * scale, C_CARD_TOP, C_CARD);
+            p.stroke_round(lay.info, 14.0 * scale, 1.0 * scale, C_BORDER);
+            p.fill_round(lay.ctrl, 14.0 * scale, C_CARD);
+            p.stroke_round(lay.ctrl, 14.0 * scale, 1.0 * scale, C_BORDER);
 
-            // 状态圆点
-            let dot_color = match state.conn {
-                ConnKind::Ble | ConnKind::Hid => C_ACCENT,
-                ConnKind::Connecting => C_AMBER,
-                ConnKind::Off => C_TEXT3,
+            // ---- 状态胶囊与圆点 ----
+            let (pill_bg, dot_color) = match state.conn {
+                ConnKind::Ble | ConnKind::Hid => (C_ACCENT_SOFT, C_ACCENT),
+                ConnKind::Connecting => (C_AMBER_SOFT, C_AMBER),
+                ConnKind::Off => (0x1F7D8FA4, C_TEXT3),
             };
-            p.fill_circle(lay.dot.0, lay.dot.1, 4.0 * scale, dot_color);
+            p.fill_round(lay.status_pill, 12.0 * scale, pill_bg);
+            p.fill_circle(
+                lay.dot.0,
+                lay.dot.1,
+                spx(8.0, scale) as f32,
+                with_alpha(dot_color, 0x28),
+            );
+            p.fill_circle(lay.dot.0, lay.dot.1, spx(4.0, scale) as f32, dot_color);
 
-            // 挡位按钮（非 9V/20V 供电时「超频」不可用）
+            // ---- 温度芯片底色 ----
+            p.fill_round(lay.cpu_chip, 9.0 * scale, C_CHIP);
+            p.fill_round(lay.gpu_chip, 9.0 * scale, C_CHIP);
+
+            // ---- 分段式固定挡位 ----
+            p.fill_round(lay.gear_track, 14.0 * scale, 0xFF0C141D);
             for (i, r) in lay.gear_btns.iter().enumerate() {
-                let gear = GEARS[i];
-                let disabled = gear == Gear::Extreme && !turbo_allowed;
-                let selected = state.gear == Some(gear) && !smart_on && !disabled;
-                let hovered = self.hover == ID_GEAR0 + i as u32 && !disabled;
-                p.fill_round(
-                    *r,
-                    6.0 * scale,
-                    if selected {
-                        C_ACCENT
-                    } else if hovered {
-                        C_BTN_HOVER
-                    } else if disabled {
-                        C_GRID
-                    } else {
-                        C_BTN
-                    },
-                );
+                let id = ID_GEAR0 + i as u32;
+                let disabled = !control_enabled(Hit::Gear(i), &state);
+                let selected =
+                    connected && state.gear == Some(GEARS[i]) && !smart_on && !disabled;
+                let hovered = hover == id && !disabled;
+                let down = pressed == id && !disabled;
+                let fill = if selected {
+                    C_ACCENT
+                } else if disabled {
+                    C_BTN_DISABLED
+                } else if down {
+                    C_BTN_PRESS
+                } else if hovered {
+                    C_BTN_HOVER
+                } else {
+                    C_BTN
+                };
+                p.fill_round(*r, 9.0 * scale, fill);
             }
 
-            // 右侧转速速度表：270° 弧形刻度 + 指针（赛车风格）
+            // 挡位与智能/系统开关之间的细分隔线
+            p.line(
+                lay.ctrl.left + spx(16.0, scale),
+                lay.ctrl.top + spx(81.0, scale),
+                lay.ctrl.right - spx(16.0, scale),
+                lay.ctrl.top + spx(81.0, scale),
+                1.0 * scale,
+                C_GRID,
+            );
+
+            // ---- 右侧速度表 ----
             {
-                let max = power_max.max(1) as f32;
                 let g = lay.gauge;
                 let cx0 = (g.left + g.right) / 2;
-                let cy0 = g.top + spx(66.0, scale);
-                let r_arc = spx(56.0, scale) as f32;
+                let cy0 = g.top + spx(60.0, scale);
+                let r_arc = spx(52.0, scale) as f32;
                 let start = 135.0f32.to_radians();
                 let sweep = 270.0f32.to_radians();
-                let angle = |v: f32| start + (v / max).clamp(0.0, 1.0) * sweep;
+                let angle = |v: f32| start + (v / power_max).clamp(0.0, 1.0) * sweep;
                 let point = |a: f32, r: f32| -> (i32, i32) {
                     let (s, c) = (a.sin(), a.cos());
                     (
@@ -948,46 +1139,52 @@ impl App {
                         cy0 + (r * s).round() as i32,
                     )
                 };
-                // 背景弧
                 let mut arc: Vec<(i32, i32)> = Vec::with_capacity(64);
                 for i in 0..=56 {
                     let a = start + sweep * (i as f32 / 56.0);
                     arc.push(point(a, r_arc));
                 }
-                p.polyline(&arc, spx(7.0, scale) as f32, C_TRACK);
-                // 高转红区（后 20%）
+                p.polyline(&arc, 6.0 * scale, C_TRACK);
+                // 高转区（最后 20%）
                 let mut red: Vec<(i32, i32)> = Vec::with_capacity(16);
                 for i in 0..=12 {
                     let t = 0.8 + 0.2 * (i as f32 / 12.0);
-                    red.push(point(angle(max * t), r_arc));
+                    red.push(point(angle(power_max * t), r_arc));
                 }
-                p.polyline(&red, spx(7.0, scale) as f32, 0xAAFF6B6B);
-                // 当前转速进度弧
-                let cur = self.rpm_avg.avg() as f32;
+                p.polyline(&red, 6.0 * scale, with_alpha(C_RED, 0xCC));
+
+                // 当前实测转速进度弧（断开时归零，避免残留上一台设备的读数）。
+                let cur = if connected {
+                    self.rpm_avg.avg() as f32
+                } else {
+                    0.0
+                };
                 if cur > 1.0 {
-                    let upto = (cur / max).clamp(0.0, 1.0);
+                    let upto = (cur / power_max).clamp(0.0, 1.0);
                     let steps = 40;
                     let mut prog: Vec<(i32, i32)> = Vec::with_capacity(steps + 1);
                     for i in 0..=steps {
                         let t = upto * (i as f32 / steps as f32);
-                        prog.push(point(angle(max * t), r_arc));
+                        prog.push(point(angle(power_max * t), r_arc));
                     }
-                    p.polyline(&prog, spx(7.0, scale) as f32, C_ACCENT);
+                    p.polyline(&prog, 11.0 * scale, with_alpha(C_ACCENT, 0x24));
+                    p.polyline(&prog, 6.0 * scale, C_ACCENT);
                 }
-                // 刻度：每 500 一格（长），每 250 一格（短）
+
+                // 刻度：每 500 一长格，每 250 一短格
                 let mut v = 0.0f32;
-                while v <= max + 0.5 {
+                while v <= power_max + 0.5 {
                     let a = angle(v);
                     let major = (v / 500.0 - (v / 500.0).round()).abs() < 0.01;
                     let r1 = r_arc - spx(9.0, scale) as f32;
-                    let r2 = r1 - if major { spx(7.0, scale) as f32 } else { spx(4.0, scale) as f32 };
-                    let (mut x1, mut y1) = point(a, r1);
-                    let (mut x2, mut y2) = point(a, r2);
-                    if v == 0.0 {
-                        let (ta, tb) = (x1, y1);
-                        (x1, y1) = (x2, y2);
-                        (x2, y2) = (ta, tb);
-                    }
+                    let r2 = r1
+                        - if major {
+                            spx(7.0, scale) as f32
+                        } else {
+                            spx(4.0, scale) as f32
+                        };
+                    let (x1, y1) = point(a, r1);
+                    let (x2, y2) = point(a, r2);
                     p.line(
                         x1,
                         y1,
@@ -998,115 +1195,174 @@ impl App {
                     );
                     v += 250.0;
                 }
-                // 指针指向目标转速（没有目标时退回当前转速）
-                let needle_rpm = if state.target_rpm > 0 {
-                    state.target_rpm.min(power_max as u16) as f32
+
+                // 指针跟随目标转速；断开时落到零位。当前进度弧仍按实测值绘制。
+                let needle_rpm = if !connected {
+                    0.0
+                } else if state.target_rpm > 0 {
+                    state.target_rpm.min(state.power_max_rpm()) as f32
                 } else {
                     cur
                 };
-                let a_needle = angle(needle_rpm);
-                let (nx, ny) = point(a_needle, r_arc - spx(13.0, scale) as f32);
-                p.line(cx0, cy0, nx, ny, 2.6 * scale, 0xFFFFFFFF);
-                p.fill_circle(cx0, cy0, spx(5.0, scale) as f32, C_TEXT);
-                p.fill_circle(cx0, cy0, spx(2.0, scale) as f32, C_ACCENT);
+                let (nx, ny) = point(angle(needle_rpm), r_arc - spx(14.0, scale) as f32);
+                p.line(
+                    cx0,
+                    cy0,
+                    nx,
+                    ny,
+                    2.2 * scale,
+                    if connected { C_TEXT } else { C_TEXT3 },
+                );
+                p.fill_circle(
+                    nx,
+                    ny,
+                    spx(2.7, scale) as f32,
+                    if connected { C_ACCENT } else { C_TEXT3 },
+                );
+                p.fill_circle(cx0, cy0, spx(7.0, scale) as f32, C_CARD);
+                p.fill_circle(cx0, cy0, spx(4.2, scale) as f32, C_TEXT);
+                p.fill_circle(cx0, cy0, spx(1.7, scale) as f32, C_ACCENT);
             }
 
-            // 智能胶囊
-            p.fill_round(
-                lay.smart_pill,
-                (lay.smart_pill.bottom - lay.smart_pill.top) as f32 / 2.0,
-                if smart_on { C_ACCENT } else { C_TRACK },
-            );
-            let knob_x = if smart_on {
-                lay.smart_pill.right - spx(11.0, scale)
+            // ---- 智能调速胶囊 ----
+            let smart_enabled = control_enabled(Hit::Smart, &state);
+            let smart_pill_color = if smart_on {
+                if smart_enabled && hover == ID_SMART {
+                    C_ACCENT_HOVER
+                } else {
+                    C_ACCENT
+                }
+            } else if !smart_enabled {
+                C_TRACK_DISABLED
+            } else if hover == ID_SMART {
+                C_TRACK_HOVER
             } else {
-                lay.smart_pill.left + spx(11.0, scale)
+                C_TRACK
+            };
+            p.fill_round(lay.smart_pill, 12.0 * scale, smart_pill_color);
+            let smart_knob_x = if smart_on {
+                lay.smart_pill.right - spx(13.0, scale)
+            } else {
+                lay.smart_pill.left + spx(13.0, scale)
             };
             p.fill_circle(
-                knob_x,
+                smart_knob_x,
                 center_y(&lay.smart_pill),
-                (lay.smart_pill.bottom - lay.smart_pill.top) as f32 / 2.0 - 3.0 * scale,
-                0xFFFFFFFF,
+                spx(8.5, scale) as f32,
+                if smart_enabled { C_TEXT } else { 0xFF526478 },
             );
 
-            // 开关胶囊（智能模式下灯光开关禁用）
+            // ---- 「编辑曲线」：开启智能后是轻盈的强调色按钮 ----
+            let edit_enabled = control_enabled(Hit::EditCurve, &state);
+            let edit_hover = hover == ID_EDIT_CURVE && edit_enabled;
+            let edit_down = pressed == ID_EDIT_CURVE && edit_enabled;
+            let edit_fill = if !edit_enabled {
+                C_BTN_DISABLED
+            } else if edit_down {
+                with_alpha(C_ACCENT, 0x3D)
+            } else if edit_hover {
+                with_alpha(C_ACCENT, 0x3D)
+            } else {
+                C_ACCENT_SOFT
+            };
+            p.fill_round(lay.edit_btn, 9.0 * scale, edit_fill);
+            if edit_enabled {
+                p.stroke_round(
+                    lay.edit_btn,
+                    9.0 * scale,
+                    1.0 * scale,
+                    if edit_hover { C_ACCENT_HOVER } else { with_alpha(C_ACCENT, 0x99) },
+                );
+            }
+
+            // ---- 灯光 / 通电自启 / 开机自启 ----
             let switch_on = [
                 state.rgb_on,
                 state.power_on_start,
                 autostart::autostart_enabled(),
             ];
-            let turbo_gear = matches!(state.gear, Some(Gear::Extreme));
+            let switch_hits = [Hit::Rgb, Hit::Power, Hit::Autostart];
+            let switch_ids = [ID_RGB, ID_POWER, ID_AUTOSTART];
             for (i, r) in lay.sw_pill.iter().enumerate() {
-                let disabled = i == 0 && (smart_on || turbo_gear);
-                let on = switch_on[i] && !disabled;
-                p.fill_round(
-                    *r,
-                    (r.bottom - r.top) as f32 / 2.0,
-                    if on {
-                        C_ACCENT
-                    } else if disabled {
-                        C_GRID
-                    } else {
-                        C_TRACK
-                    },
-                );
-                let kx = if on {
-                    r.right - spx(10.0, scale)
-                } else {
-                    r.left + spx(10.0, scale)
-                };
-                p.fill_circle(
-                    kx,
-                    center_y(r),
-                    (r.bottom - r.top) as f32 / 2.0 - 3.0 * scale,
-                    if disabled { 0xFF5A5A5A } else { 0xFFFFFFFF },
-                );
-            }
-
-            // 底部按钮
-            for (r, hover_id, primary) in [
-                (&lay.reconnect, ID_RECONNECT, false),
-                (&lay.light_btn, ID_LIGHT, false),
-                (&lay.exit, ID_EXIT, true),
-            ] {
-                let hovered = self.hover == hover_id;
-                let pressed = self.pressed == hover_id;
-                let color = if primary {
-                    if pressed {
+                let enabled = control_enabled(switch_hits[i], &state);
+                let on = switch_on[i] && enabled;
+                let hovered = enabled && hover == switch_ids[i];
+                let fill = if !enabled {
+                    C_TRACK_DISABLED
+                } else if on {
+                    if hovered {
                         C_ACCENT_HOVER
                     } else {
                         C_ACCENT
                     }
-                } else if pressed || hovered {
+                } else if hovered {
+                    C_TRACK_HOVER
+                } else {
+                    C_TRACK
+                };
+                p.fill_round(*r, 12.0 * scale, fill);
+                let knob_x = if on {
+                    r.right - spx(13.0, scale)
+                } else {
+                    r.left + spx(13.0, scale)
+                };
+                p.fill_circle(
+                    knob_x,
+                    center_y(r),
+                    spx(8.5, scale) as f32,
+                    if enabled { C_TEXT } else { 0xFF526478 },
+                );
+            }
+
+            // ---- 提示条底色：错误/智能/供电提醒各有色调，普通提示保持轻量 ----
+            let notice_bg = match notice_tone {
+                NoticeTone::Error => Some(C_RED_SOFT),
+                NoticeTone::Active => Some(C_ACCENT_SOFT),
+                NoticeTone::Warn => Some(C_AMBER_SOFT),
+                NoticeTone::Hint => None,
+            };
+            if let Some(bg) = notice_bg {
+                p.fill_round(lay.notice, 8.0 * scale, bg);
+            }
+            let notice_dot = match notice_tone {
+                NoticeTone::Error => C_RED,
+                NoticeTone::Active => C_ACCENT,
+                NoticeTone::Warn => C_AMBER,
+                NoticeTone::Hint => C_TEXT3,
+            };
+            p.fill_circle(
+                lay.notice.left + spx(12.0, scale),
+                center_y(&lay.notice),
+                spx(3.2, scale) as f32,
+                notice_dot,
+            );
+
+            // ---- 底部按钮：三个都是中性样式，强调色只留给选中/开启状态 ----
+            for (r, id, enabled) in [
+                (&lay.reconnect, ID_RECONNECT, true),
+                (
+                    &lay.light_btn,
+                    ID_LIGHT,
+                    control_enabled(Hit::LightSettings, &state),
+                ),
+                (&lay.exit, ID_EXIT, true),
+            ] {
+                let hov = hover == id && enabled;
+                let down = pressed == id && enabled;
+                let fill = if !enabled {
+                    C_BTN_DISABLED
+                } else if down {
+                    C_BTN_PRESS
+                } else if hov {
                     C_BTN_HOVER
                 } else {
                     C_BTN
                 };
-                p.fill_round(*r, 6.0 * scale, color);
+                p.fill_round(*r, 9.0 * scale, fill);
             }
-
-            // 编辑曲线按钮（仅智能开启时可点）
-            {
-                let enabled = smart_on;
-                let hovered = self.hover == ID_EDIT_CURVE && enabled;
-                p.fill_round(
-                    lay.edit_btn,
-                    6.0 * scale,
-                    if hovered { C_BTN_HOVER } else { C_BTN },
-                );
-            }
-            // 灯光设置按钮（智能开启/超频挡不可点，绘制保持普通底色）
-            {
-                let enabled = !smart_on && !turbo_gear;
-                let hovered = self.hover == ID_LIGHT && enabled;
-                if hovered {
-                    p.fill_round(lay.light_btn, 6.0 * scale, C_BTN_HOVER);
-                }
-            }
-
         }
 
-        // ---- 文本 ----
+        // ---- 文字 ----
         let f = &self.fonts;
         text_out(
             hdc,
@@ -1134,39 +1390,51 @@ impl App {
             }
             ConnKind::Connecting => text_out(
                 hdc,
-                "正在搜索 Flydigi BS1…",
+                "正在查找 Flydigi BS1…",
                 lay.device,
                 f.small,
-                C_TEXT3,
+                C_TEXT2,
                 DT_LEFT,
             ),
             ConnKind::Off => text_out(
                 hdc,
-                "打开散热器并退出官方客户端后自动连接",
+                "Flydigi BS1",
                 lay.device,
-                f.small,
-                C_TEXT3,
+                f.normal,
+                C_TEXT2,
                 DT_LEFT,
             ),
         }
 
-        let rpm_text = if matches!(state.conn, ConnKind::Off) {
-            "—".to_string()
-        } else {
+        let rpm_text = if connected {
             self.rpm_avg.avg().to_string()
+        } else {
+            "—".to_string()
         };
-        text_out(hdc, &rpm_text, lay.rpm, f.huge, C_TEXT, DT_LEFT);
+        text_out(
+            hdc,
+            &rpm_text,
+            lay.rpm,
+            f.huge,
+            if connected { C_TEXT } else { C_TEXT2 },
+            DT_LEFT,
+        );
         let num_w = text_width(hdc, &rpm_text, f.huge);
         let unit = rect(
-            lay.rpm_unit.0 + num_w + spx(8.0, scale),
+            lay.rpm_unit.0 + num_w + spx(7.0, scale),
             lay.rpm_unit.1,
             spx(64.0, scale),
             spx(22.0, scale),
         );
         text_out(hdc, "RPM", unit, f.small, C_TEXT3, DT_LEFT);
 
-        let mode = if smart_on {
-            "模式：智能转速".to_string()
+        let mode = if !connected {
+            match state.conn {
+                ConnKind::Connecting => "模式：正在连接…".to_string(),
+                _ => "模式：等待连接".to_string(),
+            }
+        } else if smart_on {
+            "模式：智能调速".to_string()
         } else if state.realtime {
             "模式：实时转速（手动）".to_string()
         } else if let Some(gear) = state.gear {
@@ -1174,29 +1442,22 @@ impl App {
         } else {
             "模式：—".to_string()
         };
-        if matches!(state.conn, ConnKind::Ble | ConnKind::Hid) {
-            text_out(
-                hdc,
-                &format!("目标 {} RPM", state.target_rpm),
-                lay.target,
-                f.normal,
-                if smart_on { C_ACCENT } else { C_TEXT2 },
-                DT_CENTER,
-            );
-        }
-        if !state.last_error.is_empty() && !matches!(state.conn, ConnKind::Ble | ConnKind::Hid) {
-            // 未连上时用整行显示错误原因（比模式信息更有用）
-            text_out(hdc, &state.last_error, lay.error, f.small, C_RED, DT_LEFT);
-        } else {
-            text_out(hdc, &mode, lay.mode, f.small, C_TEXT2, DT_LEFT);
-        }
+        text_out(
+            hdc,
+            &mode,
+            lay.mode,
+            f.small,
+            if smart_on { C_ACCENT } else { C_TEXT2 },
+            DT_LEFT,
+        );
 
+        // 温度芯片
         text_out(hdc, "CPU", lay.cpu_label, f.tiny, C_TEXT3, DT_LEFT);
         text_out(
             hdc,
             &fmt_temp(state.cpu_temp_c),
             lay.cpu_value,
-            f.normal,
+            f.small,
             temp_color(state.cpu_temp_c),
             DT_LEFT,
         );
@@ -1205,30 +1466,31 @@ impl App {
             hdc,
             &fmt_temp(state.gpu_temp_c),
             lay.gpu_value,
-            f.normal,
+            f.small,
             temp_color(state.gpu_temp_c),
             DT_LEFT,
         );
 
-        // 速度表刻度数字与 RPM 标注
+        // 速度表刻度数字
         {
-            let max = power_max.max(1) as f32;
             let g = lay.gauge;
             let cx0 = ((g.left + g.right) / 2) as f32;
-            let cy0 = g.top as f32 + spx(66.0, scale) as f32;
-            let r_arc = spx(56.0, scale) as f32;
+            let cy0 = g.top as f32 + spx(60.0, scale) as f32;
+            let r_arc = spx(52.0, scale) as f32;
             let start = 135.0f32.to_radians();
             let sweep = 270.0f32.to_radians();
-            let angle = |v: f32| start + (v / max).clamp(0.0, 1.0) * sweep;
+            let angle = |v: f32| start + (v / power_max).clamp(0.0, 1.0) * sweep;
             let mut labels: Vec<f32> = Vec::new();
-            if max >= 1000.0 {
+            if power_max >= 1000.0 {
                 labels.push(1000.0);
             }
-            if max >= 2000.0 {
+            if power_max >= 2000.0 {
                 labels.push(2000.0);
             }
-            labels.push(max);
-            let r_label = r_arc - spx(19.0, scale) as f32;
+            if !labels.iter().any(|v| (v - power_max).abs() < 1.0) {
+                labels.push(power_max);
+            }
+            let r_label = r_arc - spx(18.0, scale) as f32;
             for v in labels {
                 let a = angle(v);
                 let x = cx0 + r_label * a.cos() - spx(14.0, scale) as f32;
@@ -1238,26 +1500,56 @@ impl App {
                     &format!("{v:.0}"),
                     rect(x as i32, y as i32, spx(28.0, scale), spx(14.0, scale)),
                     f.tiny,
-                    C_TEXT2,
+                    C_TEXT3,
                     DT_CENTER,
                 );
             }
         }
 
+        if connected {
+            let target_text = if state.target_rpm > 0 {
+                format!("目标 {} RPM", state.target_rpm)
+            } else {
+                "目标 —".to_string()
+            };
+            text_out(
+                hdc,
+                &target_text,
+                lay.target,
+                f.small,
+                if smart_on { C_ACCENT } else { C_TEXT2 },
+                DT_CENTER,
+            );
+        }
+
         text_out(hdc, "固定挡位", lay.gear_title, f.small, C_TEXT2, DT_LEFT);
+        if connected {
+            text_out(
+                hdc,
+                &format!(
+                    "{} · 最高 {} RPM",
+                    state.power_mode.label_zh(),
+                    state.power_mode.max_rpm()
+                ),
+                lay.power_info,
+                f.tiny,
+                C_TEXT3,
+                DT_RIGHT,
+            );
+        }
         for (i, r) in lay.gear_btns.iter().enumerate() {
             let gear = GEARS[i];
-            let disabled = gear == Gear::Extreme && !turbo_allowed;
-            let selected = state.gear == Some(gear) && !smart_on && !disabled;
+            let disabled = !control_enabled(Hit::Gear(i), &state);
+            let selected = connected && state.gear == Some(gear) && !smart_on && !disabled;
             text_out(
                 hdc,
                 gear.name_zh(),
                 *r,
                 f.normal,
-                if disabled {
-                    C_TEXT3
-                } else if selected {
+                if selected {
                     C_ACCENT_DARK
+                } else if disabled {
+                    C_TEXT3
                 } else {
                     C_TEXT
                 },
@@ -1265,41 +1557,91 @@ impl App {
             );
         }
 
-        text_out(hdc, "智能转速", lay.smart_label, f.small, C_TEXT, DT_LEFT);
+        let smart_enabled = control_enabled(Hit::Smart, &state);
+        text_out(
+            hdc,
+            "智能转速",
+            lay.smart_label,
+            f.small,
+            if smart_enabled { C_TEXT } else { C_TEXT3 },
+            DT_LEFT,
+        );
+        text_out(
+            hdc,
+            "跟随温度自动调速",
+            lay.smart_hint,
+            f.tiny,
+            C_TEXT3,
+            DT_LEFT,
+        );
+        text_out(
+            hdc,
+            "编辑曲线",
+            lay.edit_btn,
+            f.small,
+            if !control_enabled(Hit::EditCurve, &state) {
+                C_TEXT3
+            } else if hover == ID_EDIT_CURVE {
+                C_ACCENT_HOVER
+            } else {
+                C_ACCENT
+            },
+            DT_CENTER,
+        );
 
-        let turbo_gear = matches!(state.gear, Some(Gear::Extreme));
         let sw_labels = ["灯光", "通电自启", "开机自启"];
+        let sw_hits = [Hit::Rgb, Hit::Power, Hit::Autostart];
         for (i, label) in sw_labels.iter().enumerate() {
-            let disabled = i == 0 && (smart_on || turbo_gear);
+            let enabled = control_enabled(sw_hits[i], &state);
             text_out(
                 hdc,
                 label,
                 lay.sw_label[i],
                 f.small,
-                if disabled { C_TEXT3 } else { C_TEXT },
+                if enabled { C_TEXT } else { C_TEXT3 },
                 DT_LEFT,
             );
         }
 
+        let notice_rect = rect(
+            lay.notice.left + spx(23.0, scale),
+            lay.notice.top,
+            (lay.notice.right - lay.notice.left) - spx(31.0, scale),
+            lay.notice.bottom - lay.notice.top,
+        );
         text_out(
             hdc,
-            "编辑转速曲线",
-            lay.edit_btn,
+            &notice_text,
+            notice_rect,
             f.small,
-            if smart_on { C_TEXT } else { C_TEXT3 },
-            DT_CENTER,
+            match notice_tone {
+                NoticeTone::Error => C_RED,
+                NoticeTone::Active => C_ACCENT,
+                NoticeTone::Warn => C_AMBER,
+                NoticeTone::Hint => C_TEXT2,
+            },
+            DT_LEFT,
         );
 
-        text_out(hdc, "重新连接", lay.reconnect, f.small, C_TEXT, DT_CENTER);
-        text_out(
-            hdc,
-            "灯光设置",
-            lay.light_btn,
-            f.small,
-            if smart_on || turbo_gear { C_TEXT3 } else { C_TEXT },
-            DT_CENTER,
-        );
-        text_out(hdc, "退出", lay.exit, f.small, C_ACCENT_DARK, DT_CENTER);
+        // 底部按钮文字
+        for (r, label, enabled) in [
+            (&lay.reconnect, "重新连接", true),
+            (
+                &lay.light_btn,
+                "灯光设置",
+                control_enabled(Hit::LightSettings, &state),
+            ),
+            (&lay.exit, "退出", true),
+        ] {
+            text_out(
+                hdc,
+                label,
+                *r,
+                f.small,
+                if enabled { C_TEXT } else { C_TEXT3 },
+                DT_CENTER,
+            );
+        }
     }
 }
 
@@ -1338,14 +1680,41 @@ pub(crate) fn fmt_temp(t: Option<f32>) -> String {
 // ---------------------------------------------------------------------------
 
 impl App {
-    unsafe fn on_lbutton_down(&mut self, x: i32, y: i32) {
+    /// 命中测试：只有当前状态允许操作的控件才返回命中（禁用控件不显示手型、不响应点击）。
+    fn hit_at(&self, x: i32, y: i32) -> Hit {
         let hit = self.lay.hit(x, y);
+        if control_enabled(hit, &self.current_state()) {
+            hit
+        } else {
+            Hit::None
+        }
+    }
+
+    fn current_state(&self) -> UiState {
+        match self.shared.try_lock() {
+            Some(state) => state.clone(),
+            None => self.state_cache.clone().unwrap_or_default(),
+        }
+    }
+
+    unsafe fn on_lbutton_down(&mut self, x: i32, y: i32) {
+        let hit = self.hit_at(x, y);
         self.pressed = Layout::control_id(hit);
         let _ = InvalidateRect(Some(self.hwnd), None, false);
     }
 
     unsafe fn on_mouse_move(&mut self, x: i32, y: i32) {
-        let hit = self.lay.hit(x, y);
+        // 让系统在鼠标离开窗口时发 WM_MOUSELEAVE，清掉悬停高亮；
+        // 旧代码只在 WM_MOUSEMOVE 里更新 hover，鼠标移出后按钮会一直亮着。
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        let _ = TrackMouseEvent(&mut tme);
+
+        let hit = self.hit_at(x, y);
         let id = Layout::control_id(hit);
         if id != self.hover {
             self.hover = id;
@@ -1363,7 +1732,7 @@ impl App {
     unsafe fn on_lbutton_up(&mut self, x: i32, y: i32) {
         let pressed = self.pressed;
         self.pressed = 0;
-        let hit = self.lay.hit(x, y);
+        let hit = self.hit_at(x, y);
         let id = Layout::control_id(hit);
         if pressed == id && id != 0 {
             self.activate(hit);
@@ -1426,7 +1795,7 @@ impl App {
             Hit::Autostart => {
                 let enabled = autostart::autostart_enabled();
                 match autostart::set_autostart(!enabled) {
-                    Ok(()) => {}
+                    Ok(()) => self.shared.clear_error(),
                     Err(err) => self.set_error(&err),
                 }
             }
@@ -1532,6 +1901,13 @@ unsafe extern "system" fn wndproc(
             app.on_mouse_move(x, y);
             LRESULT(0)
         }
+        WM_MOUSELEAVE => {
+            if app.hover != 0 {
+                app.hover = 0;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_SETCURSOR => DefWindowProcW(hwnd, msg, wparam, lparam),
         WM_TRAY => {
             match lparam.0 as u32 & 0xFFFF {
@@ -1635,10 +2011,171 @@ unsafe fn apply_dpi(app: &mut App, dpi: u32) {
         rc.bottom - rc.top,
         SWP_NOMOVE | SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
     );
+    // 两个二级窗口不是主窗口的子控件，必须随主窗口一起按新 DPI 重排尺寸并重绘。
+    curve::resize_curve_window(app);
     curve::invalidate_curve(app.curve.hwnd);
+    if app.light.visible {
+        light::resize_light_window(app);
+        let _ = InvalidateRect(Some(app.light.hwnd), None, false);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 测试辅助
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::PowerMode;
+
+    fn connected_state() -> UiState {
+        UiState {
+            conn: ConnKind::Ble,
+            gear: Some(Gear::Quiet),
+            power_mode: PowerMode::V20,
+            smart_available: true,
+            ..UiState::default()
+        }
+    }
+
+    #[test]
+    fn off_screen_window_position_is_clamped() {
+        assert_eq!(clamp_axis(300, 0, 1920, 442), 300);
+        assert_eq!(clamp_axis(-400, 0, 1920, 442), 0);
+        assert_eq!(clamp_axis(5000, 0, 1920, 442), 1478);
+        assert_eq!(clamp_axis(-2400, -1920, 3840, 442), -1920);
+        assert_eq!(clamp_axis(80, 0, 300, 442), 0);
+    }
+
+    #[test]
+    fn tray_start_only_stays_hidden_when_tray_exists() {
+        assert!(should_show_on_start(false, false));
+        assert!(should_show_on_start(false, true));
+        assert!(!should_show_on_start(true, true));
+        assert!(should_show_on_start(true, false));
+    }
+
+    #[test]
+    fn compact_layout_keeps_every_region_on_screen() {
+        let l = Layout::new(1.0);
+        assert_eq!((l.client_w, l.client_h), (440, 446));
+        assert!(l.info.bottom < l.ctrl.top);
+        assert!(l.ctrl.bottom < l.notice.top);
+        assert!(l.notice.bottom < l.reconnect.top);
+        assert_eq!(l.reconnect.bottom, l.exit.bottom);
+        assert_eq!(l.exit.right, 412);
+        assert!(l.gauge.right <= 412 && l.target.right <= 412);
+        assert!(l.gear_btns.windows(2).all(|p| p[0].right < p[1].left));
+        assert!(l.cpu_value.right < l.gpu_chip.left);
+    }
+
+    #[test]
+    fn switch_label_and_pill_are_both_clickable() {
+        let l = Layout::new(1.0);
+        for (i, hit) in [Hit::Rgb, Hit::Power, Hit::Autostart].into_iter().enumerate() {
+            let label = l.sw_label[i];
+            assert_eq!(l.hit((label.left + label.right) / 2, center_y(&label)), hit);
+            let pill = l.sw_pill[i];
+            assert_eq!(l.hit((pill.left + pill.right) / 2, center_y(&pill)), hit);
+        }
+    }
+
+    #[test]
+    fn device_controls_are_locked_until_connected() {
+        let mut s = connected_state();
+        assert!(control_enabled(Hit::Gear(0), &s));
+        assert!(control_enabled(Hit::Smart, &s));
+        assert!(control_enabled(Hit::Rgb, &s));
+        assert!(control_enabled(Hit::LightSettings, &s));
+
+        s.conn = ConnKind::Off;
+        for hit in [
+            Hit::Gear(0),
+            Hit::Smart,
+            Hit::Rgb,
+            Hit::Power,
+            Hit::LightSettings,
+        ] {
+            assert!(!control_enabled(hit, &s), "{hit:?} should be disabled offline");
+        }
+        assert!(control_enabled(Hit::Autostart, &s));
+        assert!(control_enabled(Hit::Reconnect, &s));
+        assert!(control_enabled(Hit::Exit, &s));
+    }
+
+    #[test]
+    fn smart_mode_owns_light_but_manual_gear_remains_available() {
+        let mut s = connected_state();
+        s.smart_enabled = true;
+        assert!(control_enabled(Hit::EditCurve, &s));
+        assert!(control_enabled(Hit::Gear(1), &s));
+        assert!(!control_enabled(Hit::Rgb, &s));
+        assert!(!control_enabled(Hit::LightSettings, &s));
+    }
+
+    #[test]
+    fn turbo_and_missing_sensors_disable_only_what_needs_them() {
+        let mut s = connected_state();
+        s.gear = Some(Gear::Extreme);
+        s.power_mode = PowerMode::V5;
+        assert!(!control_enabled(Hit::Gear(3), &s));
+        assert!(control_enabled(Hit::Gear(2), &s));
+
+        s.power_mode = PowerMode::V20;
+        assert!(control_enabled(Hit::Gear(3), &s));
+        assert!(!control_enabled(Hit::Rgb, &s));
+        assert!(!control_enabled(Hit::LightSettings, &s));
+
+        let mut s = connected_state();
+        s.smart_available = false;
+        assert!(!control_enabled(Hit::Smart, &s));
+        assert_eq!(notice_for(&s).0, "未检测到温度传感器，无法启用智能转速");
+        s.smart_enabled = true; // 已开启但温度不可用：仍允许关闭
+        assert!(control_enabled(Hit::Smart, &s));
+        assert!(control_enabled(Hit::EditCurve, &s));
+    }
+
+    #[test]
+    fn notice_prefers_errors_then_explains_current_mode() {
+        let mut s = connected_state();
+        assert_eq!(notice_for(&s), ("关闭窗口后仍会在后台保持连接".into(), NoticeTone::Hint));
+
+        s.last_error = "未找到 USB 连接的 Flydigi BS1（VID 04A0 / PID 2501）；未发现 Flydigi BS1".into();
+        let (text, tone) = notice_for(&s);
+        assert_eq!(tone, NoticeTone::Error);
+        assert_eq!(text, "未发现 BS1 · 请打开散热器并退出官方客户端");
+        assert!(text.chars().count() < 30);
+
+        s.last_error.clear();
+        s.smart_enabled = true;
+        assert_eq!(notice_for(&s).1, NoticeTone::Active);
+
+        s.smart_enabled = false;
+        s.power_mode = PowerMode::V5;
+        assert_eq!(notice_for(&s).1, NoticeTone::Warn);
+
+        s.gear = Some(Gear::Extreme);
+        s.power_mode = PowerMode::V20;
+        assert!(notice_for(&s).0.contains("专用灯效"));
+        assert_eq!(notice_for(&s).1, NoticeTone::Warn);
+
+        s.conn = ConnKind::Off;
+        s.gear = None;
+        s.last_error.clear();
+        assert!(notice_for(&s).0.contains("自动连接"));
+    }
+
+    #[test]
+    fn common_long_errors_fit_the_notice_bar() {
+        assert_eq!(
+            friendly_error("智能控制不可用：未检测到温度传感器（ACPI 热区 / NVML）"),
+            "未检测到温度传感器，无法启用智能转速"
+        );
+        assert_eq!(
+            friendly_error("超频挡需要 9V/20V 快充供电（官方要求 18W 以上充电器）"),
+            "超频挡需要 9V / 20V 快充供电"
+        );
+        assert_eq!(friendly_error("灯光设置失败: timeout"), "灯光设置失败: timeout");
+    }
+}

@@ -160,6 +160,8 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                 }
                 req => {
                     // 手动调挡位/转速会退出智能控制，避免两个控制源打架。
+                    // 不能只清标志位：还要退出设备实时模式、撤掉智能灯效并恢复用户灯效，
+                    // 与拨动「智能转速」开关走同一套清理流程。
                     if matches!(req, Request::SetGear(_) | Request::SetRealtimeRpm(_)) {
                         let was_smart = shared.lock().smart_enabled;
                         if was_smart {
@@ -170,10 +172,26 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                             shared.lock().smart_enabled = false;
                             shared.lock().smart_target_rpm = 0;
                             smart.reset();
+                            smart_light_mode = 0;
+                            smart_light_initialized = false;
+                            turbo_light = false;
+                            if let Some(t) = transport.as_mut() {
+                                exit_smart(
+                                    t,
+                                    &shared,
+                                    &mut last_status,
+                                    rgb_on_before_smart,
+                                    &cfg,
+                                    &mut last_light_sig,
+                                );
+                            }
                         }
                     }
                     if transport.is_none() {
                         remember_request(&cfg, req);
+                        if let Request::SetPowerOnStart(on) = req {
+                            shared.lock().power_on_start = on;
+                        }
                         continue;
                     }
                     let t = transport.as_mut().unwrap();
@@ -183,6 +201,21 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                         Ok(()) => {
                             shared.clear_error();
                             last_keepalive = Instant::now();
+                            // 这两个开关没有可靠的状态回报：写入成功后立即记录「最后一次写入值」。
+                            // 否则界面会一直显示旧状态，下一次点击甚至会重复发送同一命令。
+                            match req {
+                                Request::SetRgb(on) => {
+                                    shared.lock().rgb_on = on;
+                                }
+                                Request::SetPowerOnStart(on) => {
+                                    shared.lock().power_on_start = on;
+                                    if let Ok(mut c) = cfg.lock() {
+                                        c.power_on_start = on;
+                                        c.save();
+                                    }
+                                }
+                                _ => {}
+                            }
                             let leaving_turbo = match req {
                                 Request::SetGear(g) => g != Gear::Extreme,
                                 Request::SetRealtimeRpm(_) => true,
@@ -241,7 +274,10 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                 Ok(mut t) => {
                     let kind = t.kind();
                     let label = t.device_label();
-                    let smart_enabled = cfg.lock().map(|c| c.smart_enabled).unwrap_or(false);
+                    let (smart_enabled, power_on_start) = cfg
+                        .lock()
+                        .map(|c| (c.smart_enabled, c.power_on_start))
+                        .unwrap_or((false, false));
                     {
                         let mut st = shared.lock();
                         st.conn = kind;
@@ -251,6 +287,7 @@ fn run(shared: Arc<Shared>, cfg: Arc<Mutex<AppConfig>>, rx: Receiver<Request>) {
                         st.smart_enabled = smart_enabled;
                         st.smart_target_rpm = 0;
                         st.smart_available = sensors.available();
+                        st.power_on_start = power_on_start;
                     }
                     let _ = t.write_frame(&protocol::cmd_query_rgb_status());
                     let _ = t.write_frame(&protocol::cmd_query_rpm_state());

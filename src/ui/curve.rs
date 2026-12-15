@@ -1,4 +1,4 @@
-﻿//! 智能转速曲线的二级编辑窗口：可拖拽的折线编辑器。
+//! 智能转速曲线的二级编辑窗口：可拖拽的折线编辑器。
 //!
 //! 设计：
 //! - 主窗口只画曲线缩略图；点击「编辑曲线」打开本窗口。
@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, EndPaint, FillRect, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN, VK_BACK, VK_DELETE,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
+    VK_BACK, VK_DELETE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics,
@@ -30,9 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::painter::{
-    colorref, contains, lparam_xy, pcw, rect, srect, spx, text_out, wide, Painter, Fonts,
-    C_ACCENT, C_ACCENT_HOVER, C_ACCENT_SOFT, C_BG, C_BTN, C_BTN_HOVER, C_CARD,
-    C_GRID, C_TEXT, C_TEXT2, C_TEXT3,
+    colorref, contains, lparam_xy, pcw, rect, srect, spx, text_out, wide, Fonts, Painter,
+    with_alpha, C_ACCENT, C_ACCENT_DARK, C_ACCENT_HOVER, C_BG, C_BG_TOP, C_BORDER, C_BTN,
+    C_BTN_HOVER, C_CARD, C_CARD_TOP, C_GRID, C_GRID_HI, C_TEXT, C_TEXT2, C_TEXT3,
 };
 use super::{invalidate_main, App};
 
@@ -40,6 +41,7 @@ pub const CURVE_TITLE: &str = "智能转速曲线 · BS1 散热器";
 const PLOT_TEMP_MIN: f32 = 20.0;
 const PLOT_TEMP_MAX: f32 = 100.0;
 const PLOT_RPM_MIN: f32 = crate::smart::DEFAULT_MIN_RPM as f32;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 曲线编辑页的 Y 轴上限：随当前供电模式变化（5V=2700，9V/20V=3000）。
 static PLOT_RPM_MAX: std::sync::atomic::AtomicU16 =
     std::sync::atomic::AtomicU16::new(crate::smart::DEFAULT_MAX_RPM);
@@ -57,6 +59,7 @@ pub struct CurveState {
     pub hwnd: HWND,
     pub points: Vec<(f32, u16)>,
     pub hover: Option<usize>,
+    pub button_hover: Option<CurveButton>,
     pub drag: Option<usize>,
     pub pressed: Option<CurveButton>,
     pub status: String,
@@ -78,6 +81,7 @@ impl CurveState {
             hwnd: HWND::default(),
             points: Vec::new(),
             hover: None,
+            button_hover: None,
             drag: None,
             pressed: None,
             status: String::new(),
@@ -150,6 +154,7 @@ pub(super) unsafe fn open(app: &mut App) {
     normalize(&mut points);
     app.curve.points = points;
     app.curve.hover = None;
+    app.curve.button_hover = None;
     app.curve.drag = None;
     app.curve.pressed = None;
     app.curve.status = curve_status(&app.curve.points, None);
@@ -184,6 +189,7 @@ pub(super) unsafe fn close(app: &mut App) {
     app.curve.visible = false;
     app.curve.drag = None;
     app.curve.hover = None;
+    app.curve.button_hover = None;
     app.curve.pressed = None;
 }
 
@@ -243,7 +249,7 @@ unsafe fn create_window(app: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn resize_curve_window(app: &mut App) {
+pub(super) unsafe fn resize_curve_window(app: &mut App) {
     if app.curve.hwnd == HWND::default() {
         return;
     }
@@ -359,6 +365,9 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
     let full = rect(0, 0, layout.client_w, layout.client_h);
     FillRect(hdc, &full, bg);
     let _ = DeleteObject(HGDIOBJ(bg.0));
+    if let Some(painter) = Painter::new(hdc) {
+        painter.fill_round_gradient(full, 0.0, C_BG_TOP, C_BG);
+    }
 
     // 标题与提示
     text_out(
@@ -380,8 +389,9 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
 
     if let Some(painter) = Painter::new(hdc) {
         let plot = layout.plot;
-        // 坐标区背景卡片
-        painter.fill_round(plot, 8.0 * scale, C_CARD);
+        // 坐标区背景卡片（比窗口底色略亮，带细描边）
+        painter.fill_round_gradient(plot, 10.0 * scale, C_CARD_TOP, C_CARD);
+        painter.stroke_round(plot, 10.0 * scale, 1.0 * scale, C_BORDER);
 
         // 网格与刻度
         let mut t = PLOT_TEMP_MIN;
@@ -480,6 +490,7 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
             &layout.reset,
             "重置默认",
             curve.pressed == Some(CurveButton::Reset),
+            curve.button_hover == Some(CurveButton::Reset),
             false,
             scale,
             fonts,
@@ -492,6 +503,7 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
             &layout.official,
             "官方",
             curve.pressed == Some(CurveButton::Official),
+            curve.button_hover == Some(CurveButton::Official),
             false,
             scale,
             fonts,
@@ -504,6 +516,7 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
             &layout.gentle,
             "温和",
             curve.pressed == Some(CurveButton::Gentle),
+            curve.button_hover == Some(CurveButton::Gentle),
             false,
             scale,
             fonts,
@@ -516,6 +529,7 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
             &layout.cancel,
             "取消",
             curve.pressed == Some(CurveButton::Cancel),
+            curve.button_hover == Some(CurveButton::Cancel),
             false,
             scale,
             fonts,
@@ -528,6 +542,7 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
             &layout.apply,
             "应用",
             curve.pressed == Some(CurveButton::Apply),
+            curve.button_hover == Some(CurveButton::Apply),
             true,
             scale,
             fonts,
@@ -546,37 +561,45 @@ fn draw_button(
     r: &RECT,
     label: &str,
     pressed: bool,
+    hovered: bool,
     accent: bool,
     scale: f32,
     fonts: &Fonts,
     base: u32,
     hover: u32,
 ) {
-    let hovered = false;
-    let _ = hovered;
     painter.fill_round(
         *r,
-        6.0 * scale,
+        9.0 * scale,
         if accent {
             if pressed {
-                C_ACCENT_SOFT
+                with_alpha(C_ACCENT, 0xCC)
+            } else if hovered {
+                C_ACCENT_HOVER
             } else {
                 C_ACCENT
             }
         } else if pressed {
-            C_BTN
+            C_BTN_HOVER
+        } else if hovered {
+            hover
         } else {
             base
         },
     );
-    let _ = hover;
-    let color = if accent { 0xFF07131A } else { C_TEXT2 };
+    let color = if accent {
+        C_ACCENT_DARK
+    } else if hovered {
+        C_TEXT
+    } else {
+        C_TEXT2
+    };
     unsafe {
         text_out(hdc, label, *r, fonts.normal, color, 1);
     }
 }
 
-const C_GRID_HI_VALUE: u32 = C_GRID;
+const C_GRID_HI_VALUE: u32 = C_GRID_HI;
 
 // ---------------------------------------------------------------------------
 // 消息循环
@@ -588,6 +611,18 @@ fn client_rect_of(hwnd: HWND) -> RECT {
         let _ = GetClientRect(hwnd, &mut rc);
     }
     rc
+}
+
+fn button_at(layout: &CurveLayout, x: i32, y: i32) -> Option<CurveButton> {
+    [
+        (CurveButton::Reset, &layout.reset),
+        (CurveButton::Official, &layout.official),
+        (CurveButton::Gentle, &layout.gentle),
+        (CurveButton::Cancel, &layout.cancel),
+        (CurveButton::Apply, &layout.apply),
+    ]
+    .into_iter()
+    .find_map(|(button, rect)| contains(rect, x, y).then_some(button))
 }
 
 pub(super) unsafe extern "system" fn wndproc(
@@ -668,19 +703,26 @@ pub(super) unsafe extern "system" fn wndproc(
                     changed = true;
                 }
             } else {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+
                 let hover = hit_point(&app.curve.points, &layout.plot, x, y, scale);
                 if hover != app.curve.hover {
                     app.curve.hover = hover;
                     app.curve.status = curve_status(&app.curve.points, hover);
                     changed = true;
                 }
-                let cursor = if hover.is_some()
-                    || contains(&layout.reset, x, y)
-                    || contains(&layout.official, x, y)
-                    || contains(&layout.gentle, x, y)
-                    || contains(&layout.cancel, x, y)
-                    || contains(&layout.apply, x, y)
-                {
+                let button_hover = button_at(&layout, x, y);
+                if button_hover != app.curve.button_hover {
+                    app.curve.button_hover = button_hover;
+                    changed = true;
+                }
+                let cursor = if hover.is_some() || button_hover.is_some() {
                     IDC_HAND
                 } else if contains(&layout.plot, x, y) {
                     IDC_CROSS
@@ -690,6 +732,20 @@ pub(super) unsafe extern "system" fn wndproc(
                 if let Ok(c) = LoadCursorW(None, cursor) {
                     SetCursor(Some(c));
                 }
+            }
+            if changed {
+                invalidate_curve(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let mut changed = false;
+            if app.curve.hover.take().is_some() {
+                app.curve.status = curve_status(&app.curve.points, None);
+                changed = true;
+            }
+            if app.curve.button_hover.take().is_some() {
+                changed = true;
             }
             if changed {
                 invalidate_curve(hwnd);

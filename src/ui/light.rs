@@ -8,7 +8,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, FillRect, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SRCCOPY,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowRect,
     KillTimer, LoadCursorW, RegisterClassW, SetForegroundWindow, SetTimer,
@@ -20,7 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::painter::{
     colorref, contains, lparam_xy, pcw, rect, srect, spx, text_out, wide, Fonts, Painter, C_ACCENT,
-    C_ACCENT_HOVER, C_BG, C_BTN, C_BTN_HOVER, C_CARD, C_GRID, C_RED, C_TEXT, C_TEXT2, C_TEXT3,
+    C_ACCENT_DARK, C_ACCENT_HOVER, C_AMBER, C_AMBER_SOFT, C_BG, C_BTN, C_BTN_DISABLED, C_BTN_HOVER,
+    C_CARD, C_CARD_TOP, C_GRID, C_RED, C_TEXT, C_TEXT2, C_TEXT3,
 };
 use super::{invalidate_main, App};
 
@@ -32,6 +35,7 @@ pub const LIGHT_TITLE: &str = "灯光设置 · BS1 散热器";
 const MODE_COUNT: usize = 5;
 const SWATCH_COUNT: usize = 18;
 const TIMER_ID: usize = 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 // ---------------------------------------------------------------------------
 // 状态
@@ -286,7 +290,7 @@ unsafe fn create_window(app: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn resize_light_window(app: &mut App) {
+pub(super) unsafe fn resize_light_window(app: &mut App) {
     if app.light.hwnd == HWND::default() {
         return;
     }
@@ -361,7 +365,7 @@ fn apply(app: &mut App) {
         app.light.status = "已发送关灯命令".to_string();
     } else {
         app.light.status = format!(
-            "已应用：{} · RGB({}, {}, {}) · 亮度 {}%",
+            "已发送：{} · RGB({}, {}, {}) · 亮度 {}%",
             settings.mode.label_zh(),
             settings.color.r,
             settings.color.g,
@@ -423,6 +427,13 @@ pub(super) unsafe extern "system" fn wndproc(
         }
         WM_MOUSEMOVE => {
             let (x, y) = lparam_xy(lparam.0);
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
             with_app(|app| {
                 if app.light.hwnd != hwnd {
                     return;
@@ -438,6 +449,15 @@ pub(super) unsafe extern "system" fn wndproc(
                 let hover = hit_test(app, &layout, x, y);
                 if hover != app.light.hover {
                     app.light.hover = hover;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                if app.light.hwnd == hwnd && app.light.hover.is_some() {
+                    app.light.hover = None;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             });
@@ -525,14 +545,21 @@ pub(super) unsafe extern "system" fn wndproc(
             let mut result = LRESULT(0);
             with_app(|app| {
                 if app.light.hwnd == hwnd {
-                    if matches!(
-                        app.light.hover,
-                        Some(HitTarget::Mode(_))
-                            | Some(HitTarget::Swatch(_))
-                            | Some(HitTarget::Slider)
-                            | Some(HitTarget::Cancel)
-                            | Some(HitTarget::Apply)
-                    ) {
+                    let blocked = app.light.smart_on || app.light.turbo;
+                    let actionable = if blocked {
+                        matches!(app.light.hover, Some(HitTarget::Cancel))
+                    } else {
+                        matches!(
+                            app.light.hover,
+                            Some(HitTarget::Mode(_))
+                                | Some(HitTarget::Swatch(_))
+                                | Some(HitTarget::Slider)
+                                | Some(HitTarget::ResetColor)
+                                | Some(HitTarget::Cancel)
+                                | Some(HitTarget::Apply)
+                        )
+                    };
+                    if actionable {
                         let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(
                             LoadCursorW(None, IDC_HAND).ok(),
                         );
@@ -586,9 +613,10 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
 
     // 背景卡片
     if let Some(painter) = Painter::new(hdc) {
-        painter.fill_round(
+        painter.fill_round_gradient(
             srect(12.0, 8.0, 536.0, 414.0, scale),
             12.0 * scale,
+            C_CARD_TOP,
             C_CARD,
         );
     }
@@ -603,8 +631,11 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
         0,
     );
     if blocked {
-        let warning = format!("⚠ {}", light.blocked_hint);
-        text_out(hdc, &warning, layout.warning, fonts.small, C_RED, 0);
+        if let Some(painter) = Painter::new(hdc) {
+            painter.fill_round(layout.warning, 6.0 * scale, C_AMBER_SOFT);
+        }
+        let warning = format!("提示 · {}", light.blocked_hint);
+        text_out(hdc, &warning, layout.warning, fonts.tiny, C_AMBER, 0);
     }
 
     // 模式按钮
@@ -616,7 +647,7 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
         let (fill, text_color) = if blocked {
             (C_GRID, C_TEXT3)
         } else if selected {
-            (C_ACCENT, 0x00101010)
+            (C_ACCENT, C_ACCENT_DARK)
         } else if is_hover {
             (C_BTN_HOVER, C_TEXT)
         } else {
@@ -705,7 +736,7 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
 
     text_out(
         hdc,
-        "关闭 = 只发 0x46 00；其它模式会整帧上传（约 33 条命令，写入固件 flash）",
+        "应用后立即写入散热器；恢复默认会重置模式、颜色和亮度",
         layout.hint,
         fonts.tiny,
         C_TEXT3,
@@ -724,12 +755,26 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
 
     // 底部按钮
     let pressed = app.light.pressed;
-    for (r, label, hovered, primary) in [
-        (&layout.reset_color, "恢复默认颜色", matches!(hover, Some(HitTarget::ResetColor)), false),
-        (&layout.cancel, "取消", matches!(hover, Some(HitTarget::Cancel)), false),
-        (&layout.apply, "应用", matches!(hover, Some(HitTarget::Apply)), true),
+    for (r, label, hovered, primary, enabled) in [
+        (
+            &layout.reset_color,
+            "恢复默认",
+            !blocked && matches!(hover, Some(HitTarget::ResetColor)),
+            false,
+            !blocked,
+        ),
+        (&layout.cancel, "取消", matches!(hover, Some(HitTarget::Cancel)), false, true),
+        (
+            &layout.apply,
+            "应用",
+            !blocked && matches!(hover, Some(HitTarget::Apply)),
+            true,
+            !blocked,
+        ),
     ] {
-        let fill = if primary {
+        let fill = if !enabled {
+            C_BTN_DISABLED
+        } else if primary {
             if pressed == Some(HitTarget::Apply) || hovered {
                 C_ACCENT_HOVER
             } else {
@@ -743,7 +788,13 @@ unsafe fn paint(app: &mut App, hdc: HDC) {
         if let Some(painter) = Painter::new(hdc) {
             painter.fill_round(*r, 8.0 * scale, fill);
         }
-        let color = if primary { 0x00101010 } else { C_TEXT };
+        let color = if !enabled {
+            C_TEXT3
+        } else if primary {
+            C_ACCENT_DARK
+        } else {
+            C_TEXT
+        };
         text_out(hdc, label, *r, fonts.small, color, 1);
     }
 }
@@ -771,4 +822,3 @@ pub(super) unsafe fn paint_buffered(app: &mut App, hdc: HDC) {
     let _ = DeleteObject(HGDIOBJ(bitmap.0));
     let _ = DeleteDC(mem);
 }
-
